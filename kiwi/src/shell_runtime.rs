@@ -284,7 +284,8 @@ mod tests {
             Some(PathBuf::from("/also/missing")),
         );
         assert!(
-            selected == PathBuf::from("/bin/zsh") || selected == PathBuf::from("/bin/sh"),
+            selected == std::path::Path::new("/bin/zsh")
+                || selected == std::path::Path::new("/bin/sh"),
             "expected fallback shell, got {}",
             selected.display()
         );

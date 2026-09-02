@@ -1,4 +1,5 @@
 use crate::cli::error::{CliError, CliResult};
+use crate::cli::service::{APP_NAME, SERVICE_LABEL};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -23,9 +24,6 @@ pub fn run() -> CliResult<()> {
     } else {
         InstallMode::User
     };
-    let app_name = "Kiwi";
-    let bundle_id = "com.example.kiwi";
-
     println!("🚀 Installing in {:?} mode...", mode);
 
     // 2. Define Paths
@@ -48,9 +46,9 @@ pub fn run() -> CliResult<()> {
         ),
     };
 
-    let app_path = base_app_dir.join(format!("{}.app", app_name));
+    let app_path = base_app_dir.join(format!("{APP_NAME}.app"));
     let exec_dest = app_path.join("Contents/MacOS/kiwi");
-    let plist_path = launch_dir.join(format!("{}.plist", bundle_id));
+    let plist_path = launch_dir.join(format!("{SERVICE_LABEL}.plist"));
 
     // Find source binary
     let cargo_bin = PathBuf::from(&home).join(".cargo/bin/kiwi");
@@ -97,12 +95,12 @@ pub fn run() -> CliResult<()> {
 
     fs::write(
         app_path.join("Contents/Info.plist"),
-        generate_info_plist(app_name, bundle_id),
+        generate_info_plist(APP_NAME, SERVICE_LABEL),
     )
     .map_err(|e| CliError::new(format!("failed to write Info.plist: {e}")))?;
     fs::write(
         &plist_path,
-        generate_launch_plist(bundle_id, &exec_dest, &stdout_log, &stderr_log),
+        generate_launch_plist(SERVICE_LABEL, &exec_dest, &stdout_log, &stderr_log),
     )
     .map_err(|e| CliError::new(format!("failed to write launch plist: {e}")))?;
 
@@ -124,7 +122,7 @@ pub fn run() -> CliResult<()> {
         println!("⏳ Verifying service health (Attempt {})...", attempts + 1);
         thread::sleep(Duration::from_secs(2)); // Give it a moment to start/fail
 
-        if is_service_running(bundle_id, &domain)
+        if is_service_running(SERVICE_LABEL, &domain)
             .map_err(|e| CliError::new(format!("failed to inspect service state: {e}")))?
         {
             println!("✅ Kiwi is running with valid permissions!");
@@ -141,7 +139,7 @@ pub fn run() -> CliResult<()> {
         // Tell launchctl to try again immediately
         println!("🔄 Retrying service...");
         let _ = Command::new("launchctl")
-            .args(["kickstart", "-p", &format!("{}/{}", domain, bundle_id)])
+            .args(["kickstart", "-p", &format!("{domain}/{SERVICE_LABEL}")])
             .status();
 
         attempts += 1;
@@ -277,11 +275,11 @@ fn select_apple_development_identity() -> CliResult<String> {
             continue;
         }
 
-        if let Some(start) = line.find('"') {
-            if let Some(end_rel) = line[start + 1..].find('"') {
-                let end = start + 1 + end_rel;
-                identities.push(line[start + 1..end].to_string());
-            }
+        if let Some(start) = line.find('"')
+            && let Some(end_rel) = line[start + 1..].find('"')
+        {
+            let end = start + 1 + end_rel;
+            identities.push(line[start + 1..end].to_string());
         }
     }
 

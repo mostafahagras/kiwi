@@ -1,90 +1,66 @@
 use core::ffi::c_void;
-use core_foundation::{
-    base::TCFType,
-    mach_port::{CFMachPort, CFMachPortInvalidate, CFMachPortRef},
-};
-use core_graphics::event::{
-    CGEvent, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CallbackResult,
-};
-use foreign_types::ForeignType;
-use std::{mem::ManuallyDrop, ptr};
+use objc2_core_foundation::{CFMachPort, CFRetained};
+use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement};
+use std::ptr::{self, NonNull};
 
-pub type CGEventMask = u64;
-pub type CGEventTapProxy = *const c_void;
+pub use objc2_core_graphics::{CGEventTapProxy, CGEventType};
+
+/// CoreGraphics omits this legacy event value from the generated enum even
+/// though the event tap API still accepts it on macOS.
+pub(crate) const SYSTEM_DEFINED_EVENT_TYPE: CGEventType = CGEventType(14);
+
+/// The event tap callback can keep, drop, or replace the current event.
+#[allow(dead_code)]
+pub enum CallbackResult {
+    Keep,
+    Drop,
+    Replace(CFRetained<CGEvent>),
+}
 
 type CGEventTapCallbackFn<'tap_life> =
     Box<dyn Fn(CGEventTapProxy, CGEventType, &CGEvent) -> CallbackResult + 'tap_life>;
 
-type CGEventTapCallBackInternal = unsafe extern "C" fn(
+unsafe extern "C-unwind" fn cg_event_tap_callback_internal(
     proxy: CGEventTapProxy,
-    etype: u32,
-    event: *mut c_void,
-    user_info: *const c_void,
-) -> *mut c_void;
+    event_type: CGEventType,
+    event: NonNull<CGEvent>,
+    user_info: *mut c_void,
+) -> *mut CGEvent {
+    // CoreGraphics borrows the event for the callback; no retain or release
+    // is performed for this reference.
+    let event_ref = unsafe { event.as_ref() };
+    let callback = unsafe { &*user_info.cast::<CGEventTapCallbackFn>() };
 
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CGEventType {
-    Null = 0,
-    LeftMouseDown = 1,
-    RightMouseDown = 3,
-    KeyDown = 10,
-    KeyUp = 11,
-    FlagsChanged = 12,
-    SystemDefined = 14,
-    OtherMouseDown = 25,
-}
-
-impl CGEventType {
-    pub const fn from_raw(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Null),
-            1 => Some(Self::LeftMouseDown),
-            3 => Some(Self::RightMouseDown),
-            10 => Some(Self::KeyDown),
-            11 => Some(Self::KeyUp),
-            12 => Some(Self::FlagsChanged),
-            14 => Some(Self::SystemDefined),
-            25 => Some(Self::OtherMouseDown),
-            _ => None,
-        }
-    }
-
-    pub const fn as_raw(self) -> u32 {
-        self as u32
-    }
-
-    const fn to_mask_bit(self) -> CGEventMask {
-        let raw = self.as_raw();
-        if raw >= 64 { 0 } else { 1u64 << raw }
-    }
-}
-
-unsafe extern "C" fn cg_event_tap_callback_internal(
-    proxy: CGEventTapProxy,
-    etype: u32,
-    event: *mut c_void,
-    user_info: *const c_void,
-) -> *mut c_void {
-    let callback = user_info as *mut CGEventTapCallbackFn;
-    let event = ManuallyDrop::new(unsafe { CGEvent::from_ptr(event.cast()) });
-
-    let Some(event_type) = CGEventType::from_raw(etype) else {
-        return event.as_ptr().cast();
+    let Some(event_type) = event_type_from_raw(event_type.0) else {
+        return event.as_ptr();
     };
 
-    use CallbackResult::*;
-    let callback_result = unsafe { (*callback)(proxy, event_type, &event) };
-    match callback_result {
-        Keep => event.as_ptr().cast(),
-        Drop => ptr::null_mut(),
-        Replace(new_event) => ManuallyDrop::new(new_event).as_ptr().cast(),
+    match callback(proxy, event_type, event_ref) {
+        CallbackResult::Keep => event.as_ptr(),
+        CallbackResult::Drop => ptr::null_mut(),
+        // The callback contract transfers the replacement event pointer to
+        // CoreGraphics, so intentionally consume its +1 retain here.
+        CallbackResult::Replace(new_event) => CFRetained::into_raw(new_event).as_ptr(),
+    }
+}
+
+fn event_type_from_raw(raw: u32) -> Option<CGEventType> {
+    match raw {
+        0 => Some(CGEventType::Null),
+        1 => Some(CGEventType::LeftMouseDown),
+        3 => Some(CGEventType::RightMouseDown),
+        10 => Some(CGEventType::KeyDown),
+        11 => Some(CGEventType::KeyUp),
+        12 => Some(CGEventType::FlagsChanged),
+        14 => Some(SYSTEM_DEFINED_EVENT_TYPE),
+        25 => Some(CGEventType::OtherMouseDown),
+        _ => None,
     }
 }
 
 #[must_use = "CGEventTap is disabled when dropped"]
 pub struct CGEventTap<'tap_life> {
-    mach_port: CFMachPort,
+    mach_port: CFRetained<CFMachPort>,
     _callback: Box<CGEventTapCallbackFn<'tap_life>>,
 }
 
@@ -97,7 +73,7 @@ impl CGEventTap<'static> {
         callback: F,
     ) -> Result<Self, ()> {
         // SAFETY: callback is 'static so even if this object is forgotten it
-        // will be valid to call. F is safe to send across threads.
+        // will remain valid to call. F is safe to send across threads.
         unsafe { Self::new_unchecked(tap, place, options, events_of_interest, callback) }
     }
 }
@@ -114,34 +90,43 @@ impl<'tap_life> CGEventTap<'tap_life> {
         events_of_interest: Vec<CGEventType>,
         callback: impl Fn(CGEventTapProxy, CGEventType, &CGEvent) -> CallbackResult + 'tap_life,
     ) -> Result<Self, ()> {
-        let event_mask: CGEventMask = events_of_interest
-            .iter()
-            .fold(CGEventType::Null as CGEventMask, |mask, etype| {
-                mask | etype.to_mask_bit()
-            });
+        let event_mask = events_of_interest.iter().fold(0, |mask, event_type| {
+            let raw = event_type.0;
+            if raw < 64 {
+                mask | (1_u64 << raw)
+            } else {
+                mask
+            }
+        });
 
-        let cb: Box<CGEventTapCallbackFn> = Box::new(Box::new(callback));
-        let cbr = Box::into_raw(cb);
+        let callback: CGEventTapCallbackFn<'tap_life> = Box::new(callback);
+        let callback_ptr: *mut CGEventTapCallbackFn<'tap_life> = Box::into_raw(Box::new(callback));
 
-        let event_tap_ref = unsafe {
-            CGEventTapCreate(
+        // The generated binding owns the +1 CFMachPort result as a
+        // CFRetained, and accepts the generated callback ABI directly.
+        let event_tap = unsafe {
+            CGEvent::tap_create(
                 tap,
                 place,
                 options,
                 event_mask,
-                cg_event_tap_callback_internal,
-                cbr.cast(),
+                Some(cg_event_tap_callback_internal),
+                callback_ptr.cast(),
             )
         };
 
-        if !event_tap_ref.is_null() {
-            Ok(Self {
-                mach_port: unsafe { CFMachPort::wrap_under_create_rule(event_tap_ref) },
-                _callback: unsafe { Box::from_raw(cbr) },
-            })
-        } else {
-            let _ = unsafe { Box::from_raw(cbr) };
-            Err(())
+        match event_tap {
+            Some(mach_port) => Ok(Self {
+                mach_port,
+                // SAFETY: callback_ptr was created by Box::into_raw above and
+                // remains owned by this tap until it is dropped.
+                _callback: unsafe { Box::from_raw(callback_ptr) },
+            }),
+            None => {
+                // SAFETY: callback_ptr was not handed to a live event tap.
+                drop(unsafe { Box::from_raw(callback_ptr) });
+                Err(())
+            }
         }
     }
 
@@ -150,26 +135,12 @@ impl<'tap_life> CGEventTap<'tap_life> {
     }
 
     pub fn enable(&self) {
-        unsafe { CGEventTapEnable(self.mach_port.as_concrete_TypeRef(), true) }
+        CGEvent::tap_enable(&self.mach_port, true);
     }
 }
 
 impl Drop for CGEventTap<'_> {
     fn drop(&mut self) {
-        unsafe { CFMachPortInvalidate(self.mach_port.as_CFTypeRef() as *mut _) };
+        self.mach_port.invalidate();
     }
-}
-
-#[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" {
-    fn CGEventTapCreate(
-        tap: CGEventTapLocation,
-        place: CGEventTapPlacement,
-        options: CGEventTapOptions,
-        events_of_interest: CGEventMask,
-        callback: CGEventTapCallBackInternal,
-        user_info: *const c_void,
-    ) -> CFMachPortRef;
-
-    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
 }

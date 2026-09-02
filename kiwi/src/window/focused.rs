@@ -1,29 +1,36 @@
 use super::list::dict_to_window_info;
-use crate::ffi::*;
-use crate::{event_tap::{CGEventTap, CGEventType}, input::USER_DATA};
-use core_foundation::array::CFArray;
-use core_foundation::base::{CFType, CFTypeRef, TCFType};
-use core_foundation::dictionary::CFDictionary;
-use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
-use core_foundation::string::CFString;
-use core_graphics::event::{
-    CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CallbackResult, EventField,
+use crate::event_tap::CallbackResult;
+use crate::ffi::_AXUIElementGetWindow;
+use crate::{
+    event_tap::{CGEventTap, CGEventType},
+    input::USER_DATA,
 };
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObject, Sel};
 use objc2::{ClassType, class, msg_send, sel};
+use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_application_services::{AXError, AXUIElement};
+use objc2_core_foundation::{
+    CFArray, CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFString, CFType,
+    kCFRunLoopCommonModes,
+};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGWindowID,
+    CGWindowListCopyWindowInfo, CGWindowListOption,
+};
 use objc2_foundation::ns_string;
+use std::ptr::NonNull;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::thread;
 use tracing::warn;
 
 pub struct FocusedWindowRef {
-    inner: CFType,
+    inner: CFRetained<AXUIElement>,
 }
 
 impl FocusedWindowRef {
-    pub fn as_cf_type_ref(&self) -> CFTypeRef {
-        self.inner.as_CFTypeRef()
+    pub(crate) fn as_ax_element(&self) -> &AXUIElement {
+        &self.inner
     }
 }
 
@@ -43,112 +50,62 @@ impl FocusedAppInfo {
 }
 
 pub fn get_focused_window() -> Option<super::list::WindowInfo> {
-    unsafe {
-        let window_ref = get_focused_window_ref()?;
+    let window_ref = get_focused_window_ref()?;
 
-        let mut wid: CGWindowID = 0;
-        let ax_err = _AXUIElementGetWindow(window_ref.as_cf_type_ref(), &mut wid);
-        if ax_err != AXError::Success || wid == 0 {
-            return None;
-        }
-
-        let options = CGWindowListOption::OPTION_INCLUDING_WINDOW
-            | CGWindowListOption::EXCLUDE_DESKTOP_ELEMENTS;
-        let array_ref = CGWindowListCopyWindowInfo(options, wid);
-        if array_ref.is_null() {
-            return None;
-        }
-
-        let array: CFArray<CFDictionary<CFString, CFType>> =
-            CFArray::wrap_under_create_rule(array_ref as *mut _);
-
-        for i in 0..array.len() {
-            if let Some(dict_ref) = array.get(i)
-                && let Some(win) = dict_to_window_info(&dict_ref)
-                && win.id == wid
-            {
-                return Some(win);
-            }
-        }
-
-        None
+    let mut wid: CGWindowID = 0;
+    let ax_err = unsafe { _AXUIElementGetWindow(window_ref.as_ax_element(), &mut wid) };
+    if ax_err != AXError::Success || wid == 0 {
+        return None;
     }
+
+    let options =
+        CGWindowListOption::OptionIncludingWindow | CGWindowListOption::ExcludeDesktopElements;
+    let array = CGWindowListCopyWindowInfo(options, wid)?;
+    // Core Graphics returns an array of window dictionaries; specialize its
+    // untyped CFArray only after taking ownership of the +1 result.
+    let array: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
+        unsafe { CFRetained::cast_unchecked(array) };
+
+    for dict in array.iter() {
+        if let Some(win) = dict_to_window_info(&dict)
+            && win.id == wid
+        {
+            return Some(win);
+        }
+    }
+
+    None
 }
 
 pub fn get_focused_window_ref() -> Option<FocusedWindowRef> {
     let pid = get_frontmost_app_pid()?;
 
-    let app_ref = unsafe { AXUIElementCreateApplication(pid) };
-    if app_ref.is_null() {
-        return None;
-    }
-    // AXUIElementCreateApplication returns +1 retain; wrap to release on scope exit.
-    let app_ref = unsafe { CFType::wrap_under_create_rule(app_ref as _) };
+    let app_ref = unsafe { AXUIElement::new_application(pid) };
 
-    let attribute = CFString::from_static_string("AXFocusedWindow");
-    let mut window_ref: CFTypeRef = std::ptr::null();
-    let result = unsafe {
-        // AXUIElementCopyAttributeValue returns a +1 retained object in `window_ref`.
-        AXUIElementCopyAttributeValue(
-            app_ref.as_CFTypeRef(),
-            attribute.as_concrete_TypeRef(),
-            &mut window_ref,
-        )
-    };
-
-    if result != AXError::Success || window_ref.is_null() {
+    let attribute = CFString::from_static_str("AXFocusedWindow");
+    let mut value: *const CFType = std::ptr::null();
+    let result = unsafe { app_ref.copy_attribute_value(&attribute, NonNull::from(&mut value)) };
+    if result != AXError::Success {
         return None;
     }
 
-    let window_ref = unsafe { CFType::wrap_under_create_rule(window_ref as _) };
-    Some(FocusedWindowRef { inner: window_ref })
+    let value =
+        NonNull::new(value.cast_mut()).map(|value| unsafe { CFRetained::from_raw(value) })?;
+    let inner = value.downcast::<AXUIElement>().ok()?;
+    Some(FocusedWindowRef { inner })
 }
 
 fn get_frontmost_app_pid() -> Option<i32> {
-    unsafe {
-        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        if workspace.is_null() {
-            return None;
-        }
-
-        let frontmost_app: *mut AnyObject = msg_send![workspace, frontmostApplication];
-        if frontmost_app.is_null() {
-            return None;
-        }
-
-        let pid: i32 = msg_send![frontmost_app, processIdentifier];
-        Some(pid)
-    }
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
 }
 
 pub fn get_frontmost_app_name() -> Option<String> {
-    unsafe {
-        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        if workspace.is_null() {
-            return None;
-        }
-
-        let frontmost_app: *mut AnyObject = msg_send![workspace, frontmostApplication];
-        if frontmost_app.is_null() {
-            return None;
-        }
-
-        let name_nsstring: *mut AnyObject = msg_send![frontmost_app, localizedName];
-        if name_nsstring.is_null() {
-            return None;
-        }
-
-        let name_c_str: *const std::os::raw::c_char = msg_send![name_nsstring, UTF8String];
-        if name_c_str.is_null() {
-            return None;
-        }
-
-        Some(
-            std::ffi::CStr::from_ptr(name_c_str)
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .and_then(|app| app.localizedName())
+        .map(|name| name.to_string())
 }
 
 static FOCUSED_APP: LazyLock<Arc<RwLock<FocusedAppInfo>>> =
@@ -173,34 +130,20 @@ fn update_focused_app_from_pid(pid: i32) {
         return;
     }
 
-    unsafe {
-        let app: *mut AnyObject =
-            msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
-        if app.is_null() {
-            return;
-        }
+    let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return;
+    };
+    let name = app
+        .localizedName()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| "Unknown".to_string());
 
-        let name_nsstring: *mut AnyObject = msg_send![app, localizedName];
-        let name = if name_nsstring.is_null() {
-            String::from("Unknown")
-        } else {
-            let name_c_str: *const std::os::raw::c_char = msg_send![name_nsstring, UTF8String];
-            if name_c_str.is_null() {
-                String::from("Unknown")
-            } else {
-                std::ffi::CStr::from_ptr(name_c_str)
-                    .to_string_lossy()
-                    .into_owned()
-            }
-        };
-
-        let mut lock = FOCUSED_APP.write().unwrap();
-        if lock.pid != pid {
-            tracing::debug!("[Focus Change] {} (pid {})", name, pid);
-        }
-
-        *lock = FocusedAppInfo { pid, name };
+    let mut lock = FOCUSED_APP.write().unwrap();
+    if lock.pid != pid {
+        tracing::debug!("[Focus Change] {} (pid {})", name, pid);
     }
+
+    *lock = FocusedAppInfo { pid, name };
 }
 
 fn update_focused_app(app: *mut AnyObject) {
@@ -222,7 +165,7 @@ fn start_annotated_session_focus_tap() {
     thread::spawn(|| {
         autoreleasepool(|_| {
             let tap = match CGEventTap::new(
-                CGEventTapLocation::AnnotatedSession,
+                CGEventTapLocation::AnnotatedSessionEventTap,
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::ListenOnly,
                 vec![
@@ -233,13 +176,18 @@ fn start_annotated_session_focus_tap() {
                     CGEventType::OtherMouseDown,
                 ],
                 move |_proxy, _event_type, event| {
-                    let user_data = event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA);
+                    let user_data = CGEvent::integer_value_field(
+                        Some(event),
+                        CGEventField::EventSourceUserData,
+                    );
                     if user_data == USER_DATA {
                         return CallbackResult::Keep;
                     }
 
-                    let pid = event.get_integer_value_field(EventField::EVENT_TARGET_UNIX_PROCESS_ID)
-                        as i32;
+                    let pid = CGEvent::integer_value_field(
+                        Some(event),
+                        CGEventField::EventTargetUnixProcessID,
+                    ) as i32;
                     update_focused_app_from_pid(pid);
                     CallbackResult::Keep
                 },
@@ -251,33 +199,26 @@ fn start_annotated_session_focus_tap() {
                 }
             };
 
-            let source = match tap.mach_port().create_runloop_source(0) {
-                Ok(source) => source,
-                Err(_) => {
-                    warn!("Failed to create annotated session tap runloop source");
-                    return;
-                }
+            let Some(source) = CFMachPort::new_run_loop_source(None, Some(tap.mach_port()), 0)
+            else {
+                warn!("Failed to create annotated session tap runloop source");
+                return;
             };
 
-            let runloop = CFRunLoop::get_current();
-            unsafe {
-                runloop.add_source(&source, kCFRunLoopCommonModes);
-            }
+            let Some(runloop) = CFRunLoop::current() else {
+                warn!("Failed to get current runloop for annotated session tap");
+                return;
+            };
+            runloop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
             tap.enable();
-            CFRunLoop::run_current();
+            CFRunLoop::run();
         });
     });
 }
 
 fn update_focused_app_from_frontmost_application() {
-    unsafe {
-        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        if workspace.is_null() {
-            return;
-        }
-
-        let frontmost_app: *mut AnyObject = msg_send![workspace, frontmostApplication];
-        update_focused_app(frontmost_app);
+    if let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() {
+        update_focused_app_from_pid(app.processIdentifier());
     }
 }
 
@@ -297,7 +238,7 @@ extern "C" fn handle_notification(_this: *mut AnyObject, _sel: Sel, notification
 fn focus_observer_class() -> &'static AnyClass {
     static FOCUS_OBSERVER_CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
 
-    *FOCUS_OBSERVER_CLASS.get_or_init(|| unsafe {
+    FOCUS_OBSERVER_CLASS.get_or_init(|| unsafe {
         if let Some(mut builder) = ClassBuilder::new(c"FocusObserver", NSObject::class()) {
             builder.add_method(
                 sel!(handleNotification:),

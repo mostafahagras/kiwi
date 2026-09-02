@@ -132,12 +132,8 @@ pub fn parse_layers(
                                         app_name,
                                     },
                                 )
-                                && let Some(trigger) = parse_keybinding(
-                                    &i_key_str,
-                                    i_key_span,
-                                    errors,
-                                    ctx,
-                                )
+                                && let Some(trigger) =
+                                    parse_keybinding(&i_key_str, i_key_span, errors, ctx)
                             {
                                 layer_binds.insert(trigger, action);
                             }

@@ -13,8 +13,11 @@ It intercepts key events globally and can:
 
 ## Workspace Layout
 
-- `./kiwi`: runtime daemon (event tap, hotkey dispatch, window ops)
-- `./kiwi-parser`: config parser and validation
+- `./kiwi`: runtime library and thin CLI binary
+- `./kiwi-parser`: platform-independent config parser and validation
+
+See [`docs/architecture.md`](docs/architecture.md) for module boundaries,
+runtime ownership, and the reload contract.
 
 ## Requirements
 
@@ -73,7 +76,8 @@ kiwi i
 kiwi install
 ```
 
-This runs the macOS bundle/launch-agent installer flow from `kiwi/src/package.rs`.
+This runs the macOS bundle/launch-agent installer flow from
+`kiwi/src/cli/commands/install.rs`.
 
 `kiwi ctl` talks to the running daemon over a local socket at `~/.kiwi/kiwi.sock`.
 
@@ -342,4 +346,5 @@ p = "open ~/code/py"
 
 - For app launching, use shell commands like `open -a "App Name"`.
 - `reload` clears transient window-state cache and rebuilds bindings from config.
+- `cwd`, `layout`, and `[menubar]` changes require a daemon restart.
 - Action execution is sequential through a single executor thread.

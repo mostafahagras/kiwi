@@ -1,9 +1,6 @@
 use crate::cli::error::CliError;
-use crate::hotkey::HotkeyManager;
-use crate::manager::{
-    self, InterceptState, action_queue_depth, clear_window_state, dispatch_action, intercept_state,
-};
-use kiwi_parser::{Action, Key, KeyBinding, Modifiers, parse_action_str};
+use crate::runtime::{DaemonRuntime, InterceptState};
+use kiwi_parser::{Action, parse_action_str, parse_keybinding_str};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
@@ -11,8 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::Arc;
 use tracing::{debug, error};
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -61,9 +57,7 @@ impl ControlResponse {
 }
 
 pub struct ControlState {
-    pub manager: Arc<Mutex<HotkeyManager>>,
-    pub config_path: PathBuf,
-    pub started_at: Instant,
+    pub runtime: Arc<DaemonRuntime>,
     pub socket_path: PathBuf,
 }
 
@@ -160,81 +154,52 @@ fn handle_request(request: ControlRequest, state: &ControlState) -> ControlRespo
     match request {
         ControlRequest::Ping => ControlResponse::ok(json!({"pong": true})),
         ControlRequest::Status => {
-            let (layers, intercept) = match state.manager.lock() {
-                Ok(mgr) => (
-                    mgr.active_layer_names(),
-                    intercept_state_label(intercept_state()),
-                ),
-                Err(_) => {
-                    return ControlResponse::err("internal", "failed to lock hotkey manager");
-                }
-            };
+            let layers = state.runtime.active_layer_names();
+            let intercept = intercept_state_label(state.runtime.intercept_state());
 
             ControlResponse::ok(json!({
                 "alive": true,
                 "pid": std::process::id(),
                 "version": env!("CARGO_PKG_VERSION"),
-                "config_path": state.config_path,
-                "uptime_secs": state.started_at.elapsed().as_secs(),
+                "config_path": state.runtime.config_path(),
+                "uptime_secs": state.runtime.uptime_secs(),
                 "active_layers": layers,
                 "intercept_mode": intercept,
-                "queue_depth": action_queue_depth(),
+                "queue_depth": state.runtime.action_queue_depth(),
             }))
         }
-        ControlRequest::Reload => {
-            crate::shell_runtime::refresh_path_cache();
-            match crate::parse_config_from_path(&state.config_path) {
-                Ok(config) => match state.manager.lock() {
-                    Ok(mut mgr) => match manager::setup_manager(&config) {
-                        Ok(new_manager) => {
-                            *mgr = new_manager;
-                            clear_window_state();
-                            ControlResponse::ok(json!({"reloaded": true}))
-                        }
-                        Err(err) => ControlResponse::err("reload_failed", err),
-                    },
-                    Err(_) => ControlResponse::err("internal", "failed to lock hotkey manager"),
-                },
-                Err(err) => ControlResponse::err("reload_failed", format!("{err:?}")),
-            }
-        }
+        ControlRequest::Reload => match state.runtime.reload() {
+            Ok(()) => ControlResponse::ok(json!({"reloaded": true})),
+            Err(error) => ControlResponse::err("reload_failed", error),
+        },
         ControlRequest::Quit => {
-            dispatch_action(Action::Quit);
+            state.runtime.dispatch_action(Action::Quit);
             ControlResponse::ok(json!({"quitting": true}))
         }
-        ControlRequest::ConfigPath => {
-            ControlResponse::ok(json!({"config_path": state.config_path.to_string_lossy()}))
-        }
+        ControlRequest::ConfigPath => ControlResponse::ok(json!({
+            "config_path": state.runtime.config_path().to_string_lossy()
+        })),
         ControlRequest::Version => {
             ControlResponse::ok(json!({"version": env!("CARGO_PKG_VERSION")}))
         }
-        ControlRequest::LayerList => match state.manager.lock() {
-            Ok(mgr) => ControlResponse::ok(json!({"layers": mgr.registered_layer_names()})),
-            Err(_) => ControlResponse::err("internal", "failed to lock hotkey manager"),
+        ControlRequest::LayerList => match state.runtime.registered_layer_names() {
+            Ok(layers) => ControlResponse::ok(json!({"layers": layers})),
+            Err(error) => ControlResponse::err("internal", error),
         },
-        ControlRequest::LayerActive => match state.manager.lock() {
-            Ok(mgr) => ControlResponse::ok(json!({"active_layers": mgr.active_layer_names()})),
-            Err(_) => ControlResponse::err("internal", "failed to lock hotkey manager"),
-        },
-        ControlRequest::LayerActivate { layer } => match state.manager.lock() {
-            Ok(mut mgr) => {
-                if layer.eq_ignore_ascii_case("root") {
-                    mgr.clear_active_layers();
-                    return ControlResponse::ok(json!({"activated": "root"}));
-                }
-
-                let app = crate::window::get_focused_app();
-                match mgr.activate_layer(&layer, &app) {
-                    Ok(_) => ControlResponse::ok(json!({"activated": layer})),
-                    Err(msg) => ControlResponse::err("unknown_layer", msg),
-                }
+        ControlRequest::LayerActive => ControlResponse::ok(json!({
+            "active_layers": state.runtime.active_layer_names()
+        })),
+        ControlRequest::LayerActivate { layer } => {
+            let app = crate::window::get_focused_app();
+            match state.runtime.activate_named_layer(&layer, &app) {
+                Ok(activated) => ControlResponse::ok(json!({"activated": activated})),
+                Err(error) => ControlResponse::err("unknown_layer", error),
             }
-            Err(_) => ControlResponse::err("internal", "failed to lock hotkey manager"),
-        },
+        }
         ControlRequest::Send { bindings } => {
             let mut processed = 0usize;
             for raw in bindings {
-                let binding = match parse_binding(&raw) {
+                let binding = match parse_keybinding_str(&raw) {
                     Ok(binding) => binding,
                     Err(msg) => {
                         return ControlResponse::err("invalid_binding", msg);
@@ -242,19 +207,12 @@ fn handle_request(request: ControlRequest, state: &ControlState) -> ControlRespo
                 };
 
                 let app = crate::window::get_focused_app();
-                match state.manager.lock() {
-                    Ok(mut mgr) => {
-                        let outcome = manager::process_injected_binding(&mut mgr, &binding, &app);
-                        processed += 1;
-                        debug!(
-                            "ctl send injected binding {} handled={} dispatched={}",
-                            raw, outcome.handled, outcome.dispatched_actions
-                        );
-                    }
-                    Err(_) => {
-                        return ControlResponse::err("internal", "failed to lock hotkey manager");
-                    }
-                }
+                let outcome = state.runtime.process_injected_binding(&binding, &app);
+                processed += 1;
+                debug!(
+                    "ctl send injected binding {} handled={} dispatched={}",
+                    raw, outcome.handled, outcome.dispatched_actions
+                );
             }
 
             ControlResponse::ok(json!({"processed": processed, "failed": 0}))
@@ -262,7 +220,7 @@ fn handle_request(request: ControlRequest, state: &ControlState) -> ControlRespo
         ControlRequest::Press { bindings } => {
             let mut processed = 0usize;
             for raw in bindings {
-                let binding = match parse_binding(&raw) {
+                let binding = match parse_keybinding_str(&raw) {
                     Ok(binding) => binding,
                     Err(msg) => {
                         return ControlResponse::err("invalid_binding", msg);
@@ -285,7 +243,7 @@ fn handle_request(request: ControlRequest, state: &ControlState) -> ControlRespo
             }
 
             let kind = action_kind(&action);
-            dispatch_action(action);
+            state.runtime.dispatch_action(action);
             ControlResponse::ok(json!({"action_kind": kind, "accepted": true}))
         }
     }
@@ -322,43 +280,6 @@ pub fn send_control_request(
         .map_err(|e| CliError::new(format!("failed to decode response: {e}")))
 }
 
-fn parse_binding(raw: &str) -> Result<KeyBinding, String> {
-    let parts: Vec<&str> = raw
-        .split(|c: char| c == '+' || c.is_whitespace())
-        .filter(|part| !part.is_empty())
-        .collect();
-
-    if parts.is_empty() {
-        return Err("binding is empty".to_string());
-    }
-
-    let mut mods = Modifiers::NONE;
-    let mut key: Option<Key> = None;
-
-    for part in parts {
-        let parsed_mod = Modifiers::parse(part);
-        if !parsed_mod.is_empty() {
-            mods |= parsed_mod;
-            continue;
-        }
-
-        if let Some(parsed_key) = Key::parse(part) {
-            if key.replace(parsed_key).is_some() {
-                return Err(format!("binding '{raw}' contains multiple keys"));
-            }
-            continue;
-        }
-
-        return Err(format!("invalid key or modifier in binding: '{part}'"));
-    }
-
-    let key = key.ok_or_else(|| format!("binding '{raw}' does not contain a key"))?;
-    Ok(KeyBinding {
-        modifiers: mods,
-        key,
-    })
-}
-
 fn contains_shell(action: &Action) -> bool {
     match action {
         Action::Shell(_) => true,
@@ -378,7 +299,6 @@ fn action_kind(action: &Action) -> &'static str {
         Action::Reload => "reload",
         Action::Quit => "quit",
         Action::SleepFor(_) => "sleep_for",
-        Action::SleepUntil(_) => "sleep_until",
         Action::Swallow(_) => "swallow",
         Action::Pass(_) => "pass",
         Action::Sequence(_) => "sequence",
@@ -404,12 +324,35 @@ fn intercept_state_label(state: InterceptState) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_shell, parse_binding};
-    use kiwi_parser::{Action, Key, KeyBinding, Modifiers, parse_action_str};
+    use super::{ControlRequest, ControlState, contains_shell, handle_request};
+    use crate::hotkey::compiler::compile_config;
+    use crate::runtime::DaemonRuntime;
+    use kiwi_parser::{Action, Key, KeyBinding, Modifiers, parse_action_str, parse_keybinding_str};
+    use std::path::PathBuf;
+
+    fn control_state(raw_config: &str) -> (ControlState, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "kiwi-control-test-{}-{}.toml",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("unnamed")
+        ));
+        std::fs::write(&path, raw_config).expect("write test config");
+        let config = kiwi_parser::parse_config(raw_config, path.clone()).expect("parse config");
+        let manager = compile_config(&config).expect("compile config");
+        let runtime = DaemonRuntime::new(manager, path.clone());
+        runtime.start().expect("start runtime");
+        (
+            ControlState {
+                runtime,
+                socket_path: path.with_extension("sock"),
+            },
+            path,
+        )
+    }
 
     #[test]
     fn parse_binding_accepts_modifier_and_key() {
-        let binding = parse_binding("cmd+k").expect("binding should parse");
+        let binding = parse_keybinding_str("cmd+k").expect("binding should parse");
         assert_eq!(
             binding,
             KeyBinding {
@@ -421,7 +364,7 @@ mod tests {
 
     #[test]
     fn parse_binding_accepts_function_modifier() {
-        let binding = parse_binding("fn+k").expect("binding should parse");
+        let binding = parse_keybinding_str("fn+k").expect("binding should parse");
         assert_eq!(
             binding,
             KeyBinding {
@@ -433,7 +376,7 @@ mod tests {
 
     #[test]
     fn parse_binding_rejects_multiple_keys() {
-        let err = parse_binding("k+l").expect_err("binding should fail");
+        let err = parse_keybinding_str("k+l").expect_err("binding should fail");
         assert!(err.contains("multiple keys"));
     }
 
@@ -450,5 +393,34 @@ mod tests {
             parse_action_str("shell:echo hi").expect("shell parse should succeed"),
         ]);
         assert!(contains_shell(&action));
+    }
+
+    #[test]
+    fn reload_replaces_runtime_hotkey_configuration() {
+        let (state, path) = control_state("");
+        std::fs::write(
+            &path,
+            r#"
+[layer.nav]
+activate = "cmd+n"
+j = "reload"
+"#,
+        )
+        .expect("update test config");
+
+        let reload = handle_request(ControlRequest::Reload, &state);
+        assert!(reload.ok, "reload failed: {:?}", reload.message);
+        let layers = handle_request(ControlRequest::LayerList, &state);
+        let names = layers
+            .data
+            .and_then(|data| data.get("layers").cloned())
+            .expect("layer list data");
+        assert!(
+            names
+                .as_array()
+                .is_some_and(|items| { items.iter().any(|item| item.as_str() == Some("nav")) })
+        );
+
+        std::fs::remove_file(path).expect("remove test config");
     }
 }

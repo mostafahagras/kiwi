@@ -1,11 +1,8 @@
-use crate::ffi::*;
-use core_foundation::array::CFArray;
-use core_foundation::base::{CFType, TCFType};
-use core_foundation::dictionary::CFDictionary;
-use core_foundation::number::CFNumber;
-use core_foundation::string::CFString;
-use core_graphics::display::{CGPoint, CGSize};
-use core_graphics_types::geometry::CGRect;
+use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType, CGRect};
+use objc2_core_graphics::{
+    CGRectMakeWithDictionaryRepresentation, CGWindowID, CGWindowListCopyWindowInfo,
+    CGWindowListOption,
+};
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -19,62 +16,44 @@ pub struct WindowInfo {
     pub level: i32,
 }
 
-fn k_cg_window_layer() -> CFString {
-    CFString::from_static_string("kCGWindowLayer")
-}
-fn k_cg_window_number() -> CFString {
-    CFString::from_static_string("kCGWindowNumber")
-}
-fn k_cg_window_owner_pid() -> CFString {
-    CFString::from_static_string("kCGWindowOwnerPID")
-}
-fn k_cg_window_owner_name() -> CFString {
-    CFString::from_static_string("kCGWindowOwnerName")
-}
-fn k_cg_window_name() -> CFString {
-    CFString::from_static_string("kCGWindowName")
-}
-fn k_cg_window_bounds() -> CFString {
-    CFString::from_static_string("kCGWindowBounds")
-}
-fn k_cg_window_level() -> CFString {
-    CFString::from_static_string("kCGWindowLevel")
+fn k_cg_window_level() -> objc2_core_foundation::CFRetained<CFString> {
+    CFString::from_static_str("kCGWindowLevel")
 }
 
 pub fn dict_to_window_info(dict: &CFDictionary<CFString, CFType>) -> Option<WindowInfo> {
     let id = dict
-        .find(k_cg_window_number())
-        .and_then(|v| cfnumber_to_u32(&v))?;
+        .get(unsafe { objc2_core_graphics::kCGWindowNumber })
+        .and_then(|value| cfnumber_to_u32(&value))?;
 
     let pid = dict
-        .find(k_cg_window_owner_pid())
-        .and_then(|v| cfnumber_to_i32(&v))
+        .get(unsafe { objc2_core_graphics::kCGWindowOwnerPID })
+        .and_then(|value| cfnumber_to_i32(&value))
         .unwrap_or(0);
 
     let app_name = dict
-        .find(k_cg_window_owner_name())
-        .and_then(|v| cfstring_to_string(&v))
+        .get(unsafe { objc2_core_graphics::kCGWindowOwnerName })
+        .and_then(|value| cfstring_to_string(&value))
         .unwrap_or_else(|| "Unknown".into());
 
     let title = dict
-        .find(k_cg_window_name())
-        .and_then(|v| cfstring_to_string(&v))
+        .get(unsafe { objc2_core_graphics::kCGWindowName })
+        .and_then(|value| cfstring_to_string(&value))
         .unwrap_or_default();
 
     let layer = dict
-        .find(k_cg_window_layer())
-        .and_then(|v| cfnumber_to_i32(&v))
+        .get(unsafe { objc2_core_graphics::kCGWindowLayer })
+        .and_then(|value| cfnumber_to_i32(&value))
         .unwrap_or(0);
 
     let level = dict
-        .find(k_cg_window_level())
-        .and_then(|v| cfnumber_to_i32(&v))
+        .get(&k_cg_window_level())
+        .and_then(|value| cfnumber_to_i32(&value))
         .unwrap_or(0);
 
     let frame = dict
-        .find(k_cg_window_bounds())
-        .and_then(|v| cf_dictionary_to_rect(&v))
-        .unwrap_or(CGRect::new(&CGPoint::new(0., 0.), &CGSize::new(0., 0.)));
+        .get(unsafe { objc2_core_graphics::kCGWindowBounds })
+        .and_then(|value| cf_dictionary_to_rect(&value))
+        .unwrap_or_default();
 
     Some(WindowInfo {
         id,
@@ -88,85 +67,44 @@ pub fn dict_to_window_info(dict: &CFDictionary<CFString, CFType>) -> Option<Wind
 }
 
 pub fn current_window_ids() -> Vec<CGWindowID> {
-    unsafe {
-        let options = CGWindowListOption::OPTION_ON_SCREEN_ONLY
-            | CGWindowListOption::EXCLUDE_DESKTOP_ELEMENTS;
-        let array_ref = CGWindowListCopyWindowInfo(options, 0);
-        if array_ref.is_null() {
-            return Vec::new();
-        }
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(array) = CGWindowListCopyWindowInfo(options, 0) else {
+        return Vec::new();
+    };
 
-        let array: CFArray<CFDictionary<CFString, CFType>> =
-            CFArray::wrap_under_create_rule(array_ref as *mut _);
+    // The window-list result is an array of dictionaries. Core Graphics
+    // returns an untyped CFArray, so this cast records that documented shape.
+    let array = unsafe {
+        objc2_core_foundation::CFRetained::cast_unchecked::<
+            objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>>,
+        >(array)
+    };
 
-        let mut ids = Vec::with_capacity(array.len() as usize);
-        for i in 0..array.len() {
-            if let Some(dict_ref) = array.get(i)
-                && let Some(id) = dict_ref
-                    .find(k_cg_window_number())
-                    .and_then(|v| cfnumber_to_u32(&v))
-            {
-                ids.push(id);
-            }
-        }
-
-        ids
-    }
+    array
+        .iter()
+        .filter_map(|dict| {
+            dict.get(unsafe { objc2_core_graphics::kCGWindowNumber })
+                .and_then(|value| cfnumber_to_u32(&value))
+        })
+        .collect()
 }
 
 pub fn cfnumber_to_i32(cf: &CFType) -> Option<i32> {
-    if cf.instance_of::<CFNumber>() {
-        let num = unsafe { CFNumber::wrap_under_get_rule(cf.as_CFTypeRef() as *const _ as *mut _) };
-        num.to_i32()
-    } else {
-        None
-    }
+    cf.downcast_ref::<CFNumber>()?.as_i32()
 }
 
 pub fn cfnumber_to_u32(cf: &CFType) -> Option<u32> {
-    cfnumber_to_i32(cf).map(|v| v as u32)
+    cfnumber_to_i32(cf).map(|value| value as u32)
 }
 
 pub fn cfstring_to_string(cf: &CFType) -> Option<String> {
-    if cf.instance_of::<CFString>() {
-        let s = unsafe { CFString::wrap_under_get_rule(cf.as_CFTypeRef() as *const _ as *mut _) };
-        Some(s.to_string())
-    } else {
-        None
-    }
+    cf.downcast_ref::<CFString>().map(CFString::to_string)
 }
 
 pub fn cf_dictionary_to_rect(cf: &CFType) -> Option<CGRect> {
-    if cf.instance_of::<CFDictionary>() {
-        let raw_dict = cf.as_CFTypeRef() as *const _ as *mut _;
-        let cg_dict: CFDictionary = unsafe { CFDictionary::wrap_under_get_rule(raw_dict) };
-        CGRect::from_dict_representation(&cg_dict)
-    } else {
-        None
-    }
+    let dictionary = cf.downcast_ref::<CFDictionary>()?;
+    let mut rect = CGRect::default();
+    let valid = unsafe { CGRectMakeWithDictionaryRepresentation(Some(dictionary), &mut rect) };
+    valid.then_some(rect)
 }
-
-// pub fn get_windows() -> Vec<WindowInfo> {
-//     unsafe {
-//         let options = CGWindowListOption::OPTION_ON_SCREEN_ONLY
-//             | CGWindowListOption::EXCLUDE_DESKTOP_ELEMENTS;
-//         let array_ref = CGWindowListCopyWindowInfo(options, 0);
-//         if array_ref.is_null() {
-//             return vec![];
-//         }
-
-//         let array: core_foundation::array::CFArray<CFDictionary<CFString, CFType>> = core_foundation::array::CFArray::wrap_under_create_rule(array_ref as *mut _);
-//         let mut windows = Vec::new();
-
-//         for i in 0..array.len() {
-//             if let Some(dict_ref) = array.get(i) {
-//                 if let Some(win) = dict_to_window_info(&dict_ref) {
-//                     if win.layer == 0 {
-//                         windows.push(win);
-//                     }
-//                 }
-//             }
-//         }
-//         windows
-//     }
-// }

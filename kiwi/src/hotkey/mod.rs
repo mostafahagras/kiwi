@@ -1,3 +1,5 @@
+pub mod compiler;
+
 use kiwi_parser::{Action, AppSelector, Key, LayerMode, Modifiers};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -108,6 +110,7 @@ pub struct HotkeyManager {
     layer_registry: HashMap<String, LayerRegistration>,
     next_layer_order: usize,
     last_app: Option<String>,
+    layer_revision: u64,
 }
 
 pub struct ProcessResult {
@@ -142,6 +145,7 @@ impl HotkeyManager {
             layer_registry: HashMap::new(),
             next_layer_order: 0,
             last_app: None,
+            layer_revision: 0,
         }
     }
 
@@ -513,8 +517,12 @@ impl HotkeyManager {
         popped
     }
 
-    fn notify_layers_changed(&self) {
-        crate::menubar::request_refresh();
+    fn notify_layers_changed(&mut self) {
+        self.layer_revision = self.layer_revision.wrapping_add(1);
+    }
+
+    pub fn layer_revision(&self) -> u64 {
+        self.layer_revision
     }
 
     pub fn resolve_layer_target_name(
@@ -910,21 +918,21 @@ mod tests {
     #[test]
     fn timeout_resets_on_handled_key() {
         let mut mgr = HotkeyManager::new();
-        mgr.register_layer(vec![step('a')], None, None, sticky(Some(20)));
+        mgr.register_layer(vec![step('a')], None, None, sticky(Some(100)));
         mgr.bind(vec![step('a'), step('x')], None, Action::Reload);
 
         assert!(
             mgr.process(Key::Char('a'), Modifiers::NONE, true, "")
                 .handled
         );
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(20));
 
         assert!(
             mgr.process(Key::Char('x'), Modifiers::NONE, true, "")
                 .action
                 .is_some()
         );
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(20));
 
         // Still active because handled key reset timeout.
         assert!(

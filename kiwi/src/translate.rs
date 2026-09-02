@@ -1,23 +1,14 @@
-use core_foundation::array::{CFArray, CFArrayRef};
-use core_foundation::base::{CFRelease, CFRetain, CFTypeRef, TCFType};
-use core_foundation::string::{CFString, CFStringRef};
-use std::cell::RefCell;
-use std::ffi::c_void;
-
 use crate::ffi::{
-    LMGetKbdType, TISCopyCurrentKeyboardInputSource, TISCopyCurrentKeyboardLayoutInputSource,
-    TISCreateInputSourceList, TISGetInputSourceProperty, UCKeyTranslate, UCKeyboardLayout,
-    kTISPropertyInputSourceID,
+    LMGetKbdType, TISCopyCurrentKeyboardLayoutInputSource, TISCreateInputSourceList,
+    TISGetInputSourceProperty, UCKeyTranslate, UCKeyboardLayout, kTISPropertyInputSourceID,
 };
-
-use core_foundation::base::UInt32;
-use core_foundation::data::{CFDataGetBytePtr, CFDataRef};
-
-use core_graphics::event::CGKeyCode;
-use std::os::raw::c_uint;
+use objc2_core_foundation::{CFArray, CFData, CFRetained, CFString, CFType};
+use objc2_core_graphics::CGKeyCode;
+use std::cell::RefCell;
+use std::ffi::c_uint;
 
 const K_UC_KEY_ACTION_DOWN: c_uint = 0;
-const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_BIT: UInt32 = 1 << 0;
+const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_BIT: u32 = 1 << 0;
 
 thread_local! {
     // Thread-local cache keeps layout ownership local to the runloop thread.
@@ -26,89 +17,67 @@ thread_local! {
 
 /// Owns a TIS input source (+1 retain) so the layout data pointer stays valid.
 struct LayoutHandle {
-    input_source: CFTypeRef,
+    input_source: CFRetained<CFType>,
 }
 
 impl LayoutHandle {
     fn from_current_layout() -> Option<Self> {
-        let input_source = unsafe { TISCopyCurrentKeyboardLayoutInputSource() };
-        if input_source.is_null() {
-            None
-        } else {
-            Some(Self { input_source })
-        }
+        let input_source = unsafe { TISCopyCurrentKeyboardLayoutInputSource() }?;
+        Some(Self {
+            // TISCopyCurrentKeyboardLayoutInputSource follows the Copy rule.
+            input_source: unsafe { CFRetained::from_raw(input_source) },
+        })
     }
 
     fn from_layout_id(layout_id: &str) -> Option<Self> {
-        unsafe {
-            // TISCreateInputSourceList returns +1 retained array.
-            let list_ref = TISCreateInputSourceList(std::ptr::null(), false);
-            if list_ref.is_null() {
-                return None;
-            }
+        let list = unsafe { TISCreateInputSourceList(None, false) }?;
+        // TISCreateInputSourceList follows the Create rule. Its elements are
+        // opaque CF objects, so specialize the generic array after ownership
+        // of the +1 result has been established.
+        let list: CFRetained<CFArray> = unsafe { CFRetained::from_raw(list) };
+        let list: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(list) };
+        let requested_layout_id = CFString::from_str(layout_id);
 
-            let list: CFArray<CFTypeRef> = CFArray::wrap_under_get_rule(list_ref as CFArrayRef);
-            let property_key =
-                CFString::wrap_under_get_rule(kTISPropertyInputSourceID as CFStringRef);
-            let requested_layout_id = CFString::new(layout_id);
+        let selected = list.iter().find(|source| {
+            let Some(id_ptr) =
+                (unsafe { TISGetInputSourceProperty(source, input_source_id_key()) })
+            else {
+                return false;
+            };
+            // The property is borrowed from `source`; no retain is needed for
+            // this comparison while the source list remains alive.
+            let id = unsafe { id_ptr.as_ref() };
+            let Some(id) = id.downcast_ref::<CFString>() else {
+                return false;
+            };
+            id == requested_layout_id.as_ref()
+        });
 
-            let mut selected: Option<CFTypeRef> = None;
-            for i in 0..list.len() {
-                let Some(source_ref) = list.get(i) else {
-                    continue;
-                };
-                let source = *source_ref;
-
-                let id_ptr = TISGetInputSourceProperty(source, property_key.as_concrete_TypeRef());
-                if id_ptr.is_null() {
-                    continue;
-                }
-
-                let id_cfstr = CFString::wrap_under_get_rule(id_ptr as CFStringRef);
-                if id_cfstr == requested_layout_id {
-                    // Keep source alive beyond list lifetime.
-                    let retained = CFRetain(source as _) as CFTypeRef;
-                    selected = Some(retained);
-                    break;
-                }
-            }
-
-            // Drop list (+1) after selecting source.
-            CFRelease(list_ref);
-
-            selected.map(|input_source| Self { input_source })
-        }
+        selected.map(|input_source| Self { input_source })
     }
 
     fn translate_keycode(&self, keycode: CGKeyCode) -> Option<char> {
-        let layout_data_property = CFString::new("TISPropertyUnicodeKeyLayoutData");
+        let layout_data_property = CFString::from_static_str("TISPropertyUnicodeKeyLayoutData");
         let layout_data_ref = unsafe {
-            // Property pointer is borrowed from input_source and valid while `self` lives.
-            TISGetInputSourceProperty(
-                self.input_source,
-                layout_data_property.as_concrete_TypeRef(),
-            )
-        };
-        if layout_data_ref.is_null() {
-            return None;
-        }
-
-        let layout_data = layout_data_ref as CFDataRef;
-        let layout_ptr = unsafe { CFDataGetBytePtr(layout_data) } as *const UCKeyboardLayout;
+            // The property pointer is borrowed from input_source and remains
+            // valid while the owning LayoutHandle is alive.
+            TISGetInputSourceProperty(&self.input_source, &layout_data_property)
+        }?;
+        let layout_data = unsafe { layout_data_ref.as_ref() }.downcast_ref::<CFData>()?;
+        let layout_ptr = layout_data.byte_ptr() as *const UCKeyboardLayout;
         if layout_ptr.is_null() {
             return None;
         }
 
+        // SAFETY: `layout_ptr` points into the retained TIS source's immutable
+        // Unicode layout data, and all output buffers are valid for the call.
         unsafe { translate_keycode_with_layout(keycode, layout_ptr) }
     }
 }
 
-impl Drop for LayoutHandle {
-    fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.input_source);
-        }
-    }
+fn input_source_id_key() -> &'static CFString {
+    // Carbon owns this process-lifetime static; callers only borrow it.
+    unsafe { kTISPropertyInputSourceID }
 }
 
 pub fn set_layout(layout_id: &str) {
@@ -132,7 +101,7 @@ unsafe fn translate_keycode_with_layout(
     keycode: CGKeyCode,
     layout_ptr: *const UCKeyboardLayout,
 ) -> Option<char> {
-    let mut dead_key_state: UInt32 = 0;
+    let mut dead_key_state: u32 = 0;
     let mut length: c_uint = 0;
     let mut buffer: [u16; 4] = [0; 4];
 
@@ -158,28 +127,4 @@ unsafe fn translate_keycode_with_layout(
     String::from_utf16(&buffer[..length as usize])
         .ok()
         .and_then(|s| s.chars().next())
-}
-
-#[allow(dead_code)]
-extern "C" fn input_source_changed_callback(
-    _center: *mut c_void,
-    _observer: *mut c_void,
-    _name: CFStringRef,
-    _object: *const c_void,
-    _user_info: *mut c_void,
-) {
-    unsafe {
-        let source = TISCopyCurrentKeyboardInputSource();
-        if !source.is_null() {
-            let property_key =
-                CFString::wrap_under_get_rule(kTISPropertyInputSourceID as CFStringRef);
-            let id_ptr =
-                TISGetInputSourceProperty(source as CFTypeRef, property_key.as_concrete_TypeRef());
-            if !id_ptr.is_null() {
-                let cf_str = CFString::wrap_under_get_rule(id_ptr as CFStringRef);
-                println!("✅ Switch detected! Current Source: {cf_str}");
-            }
-            CFRelease(source as CFTypeRef);
-        }
-    }
 }

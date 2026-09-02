@@ -1,6 +1,6 @@
-use crate::ffi::*;
-use core_graphics_types::geometry::CGRect;
+use objc2_core_foundation::CGRect;
+use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 
 pub fn get_main_display_bounds() -> CGRect {
-    unsafe { CGDisplayBounds(CGMainDisplayID()) }
+    CGDisplayBounds(CGMainDisplayID())
 }

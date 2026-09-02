@@ -1,5 +1,6 @@
 pub mod display;
 pub mod focused;
+pub mod layout;
 pub mod list;
 pub mod ops;
 

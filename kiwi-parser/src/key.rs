@@ -210,7 +210,43 @@ impl std::fmt::Display for Modifiers {
 pub struct KeyBinding {
     pub modifiers: Modifiers,
     pub key: Key,
-    // pub mode: KeyBindingMode,
+}
+
+/// Parses a standalone key binding without config-defined modifier aliases.
+///
+/// Runtime interfaces use this parser. Config parsing uses the span-aware
+/// parser, which additionally resolves aliases and reports source diagnostics.
+pub fn parse_keybinding_str(raw: &str) -> Result<KeyBinding, String> {
+    let parts = raw
+        .trim_start_matches('@')
+        .split(|c: char| c == '+' || c.is_whitespace())
+        .filter(|part| !part.is_empty());
+
+    let mut modifiers = Modifiers::NONE;
+    let mut key = None;
+    let mut saw_part = false;
+
+    for part in parts {
+        saw_part = true;
+        let modifier = Modifiers::parse(part);
+        if !modifier.is_empty() {
+            modifiers |= modifier;
+            continue;
+        }
+
+        let parsed_key = Key::parse(part)
+            .ok_or_else(|| format!("invalid key or modifier in binding: '{part}'"))?;
+        if key.replace(parsed_key).is_some() {
+            return Err(format!("binding '{raw}' contains multiple keys"));
+        }
+    }
+
+    if !saw_part {
+        return Err("binding is empty".to_string());
+    }
+
+    let key = key.ok_or_else(|| format!("binding '{raw}' does not contain a key"))?;
+    Ok(KeyBinding { modifiers, key })
 }
 
 impl std::fmt::Debug for KeyBinding {
@@ -230,7 +266,7 @@ impl std::fmt::Debug for KeyBinding {
 
 #[cfg(test)]
 mod tests {
-    use super::{Key, Modifiers};
+    use super::{Key, KeyBinding, Modifiers, parse_keybinding_str};
 
     #[test]
     fn parses_keyboard_brightness_aliases() {
@@ -265,5 +301,21 @@ mod tests {
             (Modifiers::COMMAND | Modifiers::FUNCTION).to_string(),
             "cmd+fn"
         );
+    }
+
+    #[test]
+    fn parses_standalone_keybinding() {
+        assert_eq!(
+            parse_keybinding_str("cmd+shift+k"),
+            Ok(KeyBinding {
+                modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+                key: Key::Char('k'),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_standalone_binding_with_multiple_keys() {
+        assert!(parse_keybinding_str("cmd+j+k").is_err());
     }
 }

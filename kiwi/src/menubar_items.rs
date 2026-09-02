@@ -1,72 +1,35 @@
-use crate::ffi::{
-    AXError, AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementPerformAction,
-    AXUIElementSetAttributeValue,
-};
-use core_foundation::base::CFTypeRef;
-use core_foundation::string::CFStringRef;
+mod search;
+
 use kiwi_parser::MenubarAction;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
-use objc2_foundation::{NSArray, NSString};
+use objc2_application_services::{AXError, AXUIElement};
+use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
+use search::{MenuPathCandidate, display_path, match_menu_candidates, normalize_component};
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRetain(cf: *const c_void) -> *const c_void;
-    fn CFRelease(cf: *mut c_void);
-    fn CFBooleanGetValue(boolean: CFBooleanRef) -> bool;
-}
-
-type AXUIElementRef = CFTypeRef;
-type CFBooleanRef = *const c_void;
 
 const K_AX_ERROR_SUCCESS: AXError = AXError::Success;
 
 #[derive(Debug)]
-struct AxElement(AXUIElementRef);
+struct AxElement(CFRetained<AXUIElement>);
 
 impl AxElement {
-    unsafe fn new(ptr: AXUIElementRef) -> Self {
-        Self(ptr)
+    fn new(element: CFRetained<AXUIElement>) -> Self {
+        Self(element)
     }
 
-    unsafe fn from_borrowed(ptr: AXUIElementRef) -> Self {
-        unsafe {
-            CFRetain(ptr);
-        }
-        Self(ptr)
-    }
-
-    fn as_ptr(&self) -> AXUIElementRef {
-        self.0
+    fn as_ptr(&self) -> &AXUIElement {
+        &self.0
     }
 }
 
 impl Clone for AxElement {
     fn clone(&self) -> Self {
-        unsafe {
-            CFRetain(self.0);
-        }
-        Self(self.0)
+        Self(self.0.clone())
     }
-}
-
-impl Drop for AxElement {
-    fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.0 as *mut c_void);
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct MenuPathCandidate {
-    path: Vec<String>,
-    has_submenu: bool,
 }
 
 #[derive(Debug)]
@@ -80,169 +43,72 @@ fn menu_path_cache() -> &'static Mutex<HashMap<i32, Vec<MenuPathCandidate>>> {
     MENU_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn display_path(path: &[String]) -> String {
-    path.join(" > ")
-}
-
-fn normalize_component(component: &str) -> String {
-    component.trim().to_lowercase()
-}
-
-fn normalize_path(path: &[String]) -> Vec<String> {
-    path.iter()
-        .map(|component| normalize_component(component))
-        .collect()
-}
-
-fn path_matches_suffix(candidate: &[String], target: &[String]) -> bool {
-    if target.is_empty() || candidate.len() < target.len() {
-        return false;
+fn copy_attribute_value(element: &AXUIElement, attribute: &CFString) -> Option<CFRetained<CFType>> {
+    let mut value: *const CFType = std::ptr::null();
+    let result = unsafe { element.copy_attribute_value(attribute, NonNull::from(&mut value)) };
+    if result != K_AX_ERROR_SUCCESS {
+        return None;
     }
 
-    let candidate_suffix = &candidate[candidate.len() - target.len()..];
-    candidate_suffix
-        .iter()
-        .zip(target)
-        .all(|(left, right)| normalize_component(left) == normalize_component(right))
+    // AXUIElementCopyAttributeValue follows the Create rule for its out value.
+    NonNull::new(value.cast_mut()).map(|value| unsafe { CFRetained::from_raw(value) })
 }
 
-fn match_menu_candidates(
-    candidates: &[MenuPathCandidate],
-    target: &[String],
-    leaf_only: bool,
-) -> Result<usize, String> {
-    let normalized_target = normalize_path(target);
-    if normalized_target.is_empty() {
-        return Err("menu path cannot be empty".into());
-    }
-
-    let hits: Vec<usize> = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, candidate)| !leaf_only || !candidate.has_submenu)
-        .filter(|(_, candidate)| path_matches_suffix(&candidate.path, &normalized_target))
-        .map(|(idx, _)| idx)
-        .collect();
-
-    match hits.as_slice() {
-        [] => Err(format!("no menu item matches '{}'", display_path(target))),
-        [idx] => Ok(*idx),
-        _ => {
-            let mut paths: Vec<String> = hits
-                .iter()
-                .map(|idx| display_path(&candidates[*idx].path))
-                .collect();
-            paths.sort();
-            paths.dedup();
-            Err(format!(
-                "menu path '{}' is ambiguous; matches: {}",
-                display_path(target),
-                paths.join(", ")
-            ))
-        }
-    }
-}
-
-unsafe fn ax_get_string(element: AXUIElementRef, attribute: &NSString) -> Option<String> {
-    let attr_cf = attribute as *const NSString as CFStringRef;
-    let mut val: CFTypeRef = std::ptr::null();
-    if unsafe { AXUIElementCopyAttributeValue(element, attr_cf, &mut val) } == K_AX_ERROR_SUCCESS
-        && !val.is_null()
-    {
-        let ns_str: Retained<NSString> = unsafe { Retained::from_raw(val as *mut NSString) }?;
-        Some(ns_str.to_string())
-    } else {
-        None
-    }
+fn ax_get_string(element: &AXUIElement, attribute: &CFString) -> Option<String> {
+    copy_attribute_value(element, attribute)?
+        .downcast::<CFString>()
+        .ok()
+        .map(|value| value.to_string())
 }
 
 fn ax_role(element: &AxElement) -> Option<String> {
-    unsafe { ax_get_string(element.as_ptr(), &NSString::from_str("AXRole")) }
+    ax_get_string(element.as_ptr(), &CFString::from_static_str("AXRole"))
 }
 
 fn ax_title(element: &AxElement) -> Option<String> {
-    unsafe { ax_get_string(element.as_ptr(), &NSString::from_str("AXTitle")) }
+    ax_get_string(element.as_ptr(), &CFString::from_static_str("AXTitle"))
 }
 
 fn ax_parent(element: &AxElement) -> Option<AxElement> {
-    let parent_attr = &NSString::from_str("AXParent");
-    let parent_attr_cf = parent_attr.as_ref() as *const NSString as CFStringRef;
-    let mut val: CFTypeRef = std::ptr::null();
-    unsafe {
-        if AXUIElementCopyAttributeValue(element.as_ptr(), parent_attr_cf, &mut val)
-            == K_AX_ERROR_SUCCESS
-            && !val.is_null()
-        {
-            Some(AxElement::new(val as AXUIElementRef))
-        } else {
-            None
-        }
-    }
+    copy_attribute_value(element.as_ptr(), &CFString::from_static_str("AXParent"))?
+        .downcast::<AXUIElement>()
+        .ok()
+        .map(AxElement::new)
 }
 
 fn ax_children(element: &AxElement) -> Vec<AxElement> {
-    let children_attr = &NSString::from_str("AXChildren");
-    let children_attr_cf = children_attr.as_ref() as *const NSString as CFStringRef;
-    let mut children_val: CFTypeRef = std::ptr::null();
-    unsafe {
-        if AXUIElementCopyAttributeValue(element.as_ptr(), children_attr_cf, &mut children_val)
-            == K_AX_ERROR_SUCCESS
-            && !children_val.is_null()
-        {
-            let arr_retained =
-                Retained::from_raw(children_val as *mut NSArray<objc2::runtime::AnyObject>);
-            let mut list = Vec::new();
-            if let Some(arr) = arr_retained {
-                for child in &*arr {
-                    let child_ref = &*child as *const AnyObject as AXUIElementRef;
-                    list.push(AxElement::from_borrowed(child_ref));
-                }
-            }
-            list
-        } else {
-            Vec::new()
-        }
-    }
+    let Some(value) =
+        copy_attribute_value(element.as_ptr(), &CFString::from_static_str("AXChildren"))
+    else {
+        return Vec::new();
+    };
+    let Ok(array) = value.downcast::<CFArray>() else {
+        return Vec::new();
+    };
+
+    // The AXChildren array contains AXUIElement values. Its untyped CFArray
+    // is reinterpreted only after the concrete array type has been checked.
+    let array: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(array) };
+    array
+        .iter()
+        .filter_map(|child| child.downcast::<AXUIElement>().ok().map(AxElement::new))
+        .collect()
 }
 
 fn ax_is_enabled(element: &AxElement) -> bool {
-    let enabled_attr = &NSString::from_str("AXEnabled");
-    let enabled_attr_cf = enabled_attr.as_ref() as *const NSString as CFStringRef;
-    let mut enabled_val: CFTypeRef = std::ptr::null();
-    unsafe {
-        if AXUIElementCopyAttributeValue(element.as_ptr(), enabled_attr_cf, &mut enabled_val)
-            == K_AX_ERROR_SUCCESS
-            && !enabled_val.is_null()
-        {
-            let b = CFBooleanGetValue(enabled_val as CFBooleanRef);
-            CFRelease(enabled_val as *mut c_void);
-            b
-        } else {
-            true
-        }
-    }
+    copy_attribute_value(element.as_ptr(), &CFString::from_static_str("AXEnabled"))
+        .and_then(|value| value.downcast::<CFBoolean>().ok())
+        .map(|value| value.value())
+        .unwrap_or(true)
 }
 
 fn menu_bar(app: &NSRunningApplication) -> Option<AxElement> {
     let pid = app.processIdentifier();
-    unsafe {
-        let ax_app = AXUIElementCreateApplication(pid);
-        if ax_app.is_null() {
-            return None;
-        }
-        let ax_app = AxElement::new(ax_app);
-
-        let menu_bar_attr = &NSString::from_str("AXMenuBar");
-        let menu_bar_attr_cf = menu_bar_attr.as_ref() as *const NSString as CFStringRef;
-        let mut menu_bar_val: CFTypeRef = std::ptr::null();
-        let err =
-            AXUIElementCopyAttributeValue(ax_app.as_ptr(), menu_bar_attr_cf, &mut menu_bar_val);
-        if err == K_AX_ERROR_SUCCESS && !menu_bar_val.is_null() {
-            Some(AxElement::new(menu_bar_val as AXUIElementRef))
-        } else {
-            None
-        }
-    }
+    let ax_app = unsafe { AXUIElement::new_application(pid) };
+    copy_attribute_value(&ax_app, &CFString::from_static_str("AXMenuBar"))?
+        .downcast::<AXUIElement>()
+        .ok()
+        .map(AxElement::new)
 }
 
 fn collect_menu_entries(
@@ -352,9 +218,8 @@ fn find_menu_component(element: &AxElement, target_name: &str) -> Option<AxEleme
 }
 
 fn press(element: &AxElement) -> Result<(), String> {
-    let press_action = &NSString::from_str("AXPress");
-    let press_action_cf = press_action.as_ref() as *const NSString as CFStringRef;
-    let result = unsafe { AXUIElementPerformAction(element.as_ptr(), press_action_cf) };
+    let press_action = CFString::from_static_str("AXPress");
+    let result = unsafe { element.as_ptr().perform_action(&press_action) };
     if result == K_AX_ERROR_SUCCESS {
         Ok(())
     } else {
@@ -467,13 +332,10 @@ fn highlight_leaf(found: &AxElement) -> Result<(), String> {
         return Ok(());
     }
 
-    let retained_found = unsafe { Retained::retain(found.as_ptr() as *mut AnyObject) }
-        .ok_or_else(|| "failed to retain menu item for highlight".to_string())?;
-    let arr = NSArray::arrayWithObject(&*retained_found);
-    let arr_cf = &*arr as *const _ as CFTypeRef;
-    let sel_attr = &NSString::from_str("AXSelectedChildren");
-    let sel_attr_cf = sel_attr.as_ref() as *const NSString as CFStringRef;
-    let err = unsafe { AXUIElementSetAttributeValue(parent.as_ptr(), sel_attr_cf, arr_cf) };
+    let arr = CFArray::from_objects(&[found.as_ptr()]);
+    let arr_cf: &CFType = arr.as_ref();
+    let sel_attr = CFString::from_static_str("AXSelectedChildren");
+    let err = unsafe { parent.as_ptr().set_attribute_value(&sel_attr, arr_cf) };
     if err == K_AX_ERROR_SUCCESS {
         Ok(())
     } else {
@@ -595,54 +457,4 @@ pub fn show(action: &MenubarAction) -> Result<(), String> {
     focus_app(&app);
     let (menu_bar, entries) = resolve_menu_entries(&app)?;
     show_entry(&app_name, &menu_bar, &entries, &action.item)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{MenuPathCandidate, match_menu_candidates};
-
-    fn candidate(path: &[&str], has_submenu: bool) -> MenuPathCandidate {
-        MenuPathCandidate {
-            path: path.iter().map(|part| part.to_string()).collect(),
-            has_submenu,
-        }
-    }
-
-    #[test]
-    fn exact_path_match_wins() {
-        let candidates = vec![
-            candidate(&["File"], true),
-            candidate(&["File", "New Tab"], false),
-            candidate(&["Edit", "Copy"], false),
-        ];
-
-        let idx = match_menu_candidates(&candidates, &["File".into(), "New Tab".into()], true)
-            .expect("should match");
-        assert_eq!(idx, 1);
-    }
-
-    #[test]
-    fn unique_leaf_suffix_matches() {
-        let candidates = vec![
-            candidate(&["File", "New Tab"], false),
-            candidate(&["Edit", "Copy"], false),
-        ];
-
-        let idx = match_menu_candidates(&candidates, &["Copy".into()], true).expect("should match");
-        assert_eq!(idx, 1);
-    }
-
-    #[test]
-    fn ambiguous_suffix_is_rejected() {
-        let candidates = vec![
-            candidate(&["File", "Copy"], false),
-            candidate(&["Edit", "Copy"], false),
-        ];
-
-        let err = match_menu_candidates(&candidates, &["Copy".into()], true)
-            .expect_err("should be ambiguous");
-        assert!(err.contains("ambiguous"));
-        assert!(err.contains("File > Copy"));
-        assert!(err.contains("Edit > Copy"));
-    }
 }

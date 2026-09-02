@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod error;
+pub(crate) mod service;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;

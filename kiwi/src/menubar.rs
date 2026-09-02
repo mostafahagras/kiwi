@@ -1,20 +1,23 @@
-use crate::manager::{InterceptState, active_layer_names_snapshot, intercept_state};
+use crate::runtime::{DaemonRuntime, InterceptState};
 use kiwi_parser::MenubarConfig;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::NSObject;
-use objc2::{define_class, msg_send, ClassType, MainThreadOnly};
+use objc2::{ClassType, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSMenu, NSStatusBar, NSStatusItem,
     NSStatusItemBehavior,
 };
-use objc2_foundation::{MainThreadMarker, NSObjectNSThreadPerformAdditions, NSTimer, NSTimeInterval, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSObjectNSThreadPerformAdditions, NSString, NSTimeInterval, NSTimer,
+};
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Instant;
 
 thread_local! {
-    static MENUBAR_STATE: RefCell<Option<MenubarState>> = RefCell::new(None);
-    static MENUBAR_OBSERVER: RefCell<Option<Retained<MenubarObserver>>> = RefCell::new(None);
+    static MENUBAR_STATE: RefCell<Option<MenubarState>> = const { RefCell::new(None) };
+    static MENUBAR_OBSERVER: RefCell<Option<Retained<MenubarObserver>>> = const { RefCell::new(None) };
 }
 
 static OBSERVER_PTR: AtomicPtr<MenubarObserver> = AtomicPtr::new(std::ptr::null_mut());
@@ -23,6 +26,7 @@ const CMD_ENABLE: &str = "enable";
 const CMD_DISABLE: &str = "disable";
 const CMD_TOGGLE: &str = "toggle";
 const CMD_REFRESH: &str = "refresh";
+const CMD_QUIT: &str = "quit";
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -40,6 +44,10 @@ define_class!(
                 CMD_DISABLE => apply_disable(),
                 CMD_TOGGLE => apply_toggle(mtm),
                 CMD_REFRESH => apply_refresh(mtm),
+                CMD_QUIT => {
+                    let app = NSApplication::sharedApplication(mtm);
+                    app.terminate(None);
+                }
                 _ => {}
             }
         }
@@ -64,6 +72,7 @@ impl MenubarObserver {
 }
 
 struct MenubarState {
+    runtime: Arc<DaemonRuntime>,
     enabled: bool,
     max_len: usize,
     status_bar: Retained<NSStatusBar>,
@@ -72,7 +81,7 @@ struct MenubarState {
     timeout_timer: Option<Retained<NSTimer>>,
 }
 
-pub fn init(config: MenubarConfig) {
+pub fn init(config: MenubarConfig, runtime: Arc<DaemonRuntime>) {
     let mtm = MainThreadMarker::new().expect("Menubar must initialize on main thread");
     let app = NSApplication::sharedApplication(mtm);
     let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -93,6 +102,7 @@ pub fn init(config: MenubarConfig) {
         }
 
         let mut state = MenubarState {
+            runtime,
             enabled: config.enabled,
             max_len: config.max_len,
             status_bar: NSStatusBar::systemStatusBar(),
@@ -123,6 +133,10 @@ pub fn request_toggle() {
 
 pub fn request_refresh() {
     send_command(CMD_REFRESH);
+}
+
+pub fn request_quit() {
+    send_command(CMD_QUIT);
 }
 
 fn send_command(cmd: &str) {
@@ -192,7 +206,11 @@ fn apply_refresh(mtm: MainThreadMarker) {
 }
 
 fn apply_timeout(mtm: MainThreadMarker) {
-    let _ = crate::manager::expire_active_layers();
+    MENUBAR_STATE.with(|cell| {
+        if let Some(state) = cell.borrow().as_ref() {
+            let _ = state.runtime.expire_active_layers();
+        }
+    });
     apply_refresh(mtm);
 }
 
@@ -236,8 +254,8 @@ fn update_title(state: &mut MenubarState, mtm: MainThreadMarker) {
         return;
     };
 
-    let layers = active_layer_names_snapshot();
-    let title = format_layer_title(&layers, state.max_len, intercept_state());
+    let layers = state.runtime.active_layer_names();
+    let title = format_layer_title(&layers, state.max_len, state.runtime.intercept_state());
     let title = NSString::from_str(&title);
     button.setTitle(&title);
 }
@@ -247,7 +265,7 @@ fn schedule_timeout(state: &mut MenubarState) {
         timer.invalidate();
     }
 
-    let Some(deadline) = crate::manager::next_layer_deadline() else {
+    let Some(deadline) = state.runtime.next_layer_deadline() else {
         return;
     };
 
@@ -328,5 +346,8 @@ fn truncate_layer(path: &str, max_len: usize) -> String {
         return last.clone();
     }
 
-    last.chars().take(max_len.saturating_sub(1)).collect::<String>() + "…"
+    last.chars()
+        .take(max_len.saturating_sub(1))
+        .collect::<String>()
+        + "…"
 }

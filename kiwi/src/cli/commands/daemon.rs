@@ -1,11 +1,10 @@
 use crate::cli::error::{CliError, CliResult};
+use crate::cli::service::SERVICE_LABEL;
 use crate::cli::{DaemonArgs, DaemonCommand, LogArgs};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-
-const SERVICE_LABEL: &str = "com.example.kiwi";
 
 pub fn run(args: DaemonArgs) -> CliResult<()> {
     let uid = current_uid()?;

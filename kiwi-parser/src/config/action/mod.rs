@@ -11,7 +11,7 @@ use miette::{NamedSource, SourceSpan};
 pub use resize::Resize;
 pub use snap::Snap;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use toml_span::value::ValueInner;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,9 +53,6 @@ pub enum Action {
     Quit,
     /// Passes all user input for the specified duration
     SleepFor(Duration),
-    /// Passes all user input until the specified instant
-    /// Possible usage: SleepUntil(tomorrow)
-    SleepUntil(Instant),
     /// Swallows all user input until binding is intercepted.
     /// Useful for cleaning the keyboard
     Swallow(KeyBinding),
@@ -121,16 +118,16 @@ pub fn parse_action(
         }
 
         // Case C: A structured action table (e.g. { action = "menubar:click", item = [...] })
-        ValueInner::Table(table) => {
-            parse_structured_action_table(table, span, errors, ctx, scope)
-        }
+        ValueInner::Table(table) => parse_structured_action_table(table, span, errors, ctx, scope),
 
         _ => {
             errors.push(ConfigError::InvalidBinding {
                 src: ctx.src.clone(),
                 raw: "Unsupported TOML type for action".into(),
                 span,
-                message: "Action must be a string, an array of strings, or a structured action table".into(),
+                message:
+                    "Action must be a string, an array of strings, or a structured action table"
+                        .into(),
             });
             None
         }
@@ -169,17 +166,18 @@ fn parse_structured_action_table(
     };
 
     match action_name.trim() {
-        "menubar:click" => parse_menubar_action_table(table, span, errors, ctx, scope)
-            .map(Action::MenubarClick),
-        "menubar:show" => parse_menubar_action_table(table, span, errors, ctx, scope)
-            .map(Action::MenubarShow),
+        "menubar:click" => {
+            parse_menubar_action_table(table, span, errors, ctx, scope).map(Action::MenubarClick)
+        }
+        "menubar:show" => {
+            parse_menubar_action_table(table, span, errors, ctx, scope).map(Action::MenubarShow)
+        }
         _ => {
             errors.push(ConfigError::InvalidBinding {
                 src: ctx.src.clone(),
                 raw: action_name.to_string(),
                 span: action_span,
-                message: "menubar action tables must use `menubar:click` or `menubar:show`"
-                    .into(),
+                message: "menubar action tables must use `menubar:click` or `menubar:show`".into(),
             });
             None
         }
@@ -480,9 +478,7 @@ fn parse_repeat_call(
     errors: &mut Vec<ConfigError>,
     ctx: &ValidationContext,
 ) -> Option<Action> {
-    let Some(inner) = raw.strip_prefix("repeat(") else {
-        return None;
-    };
+    let inner = raw.strip_prefix("repeat(")?;
     let Some(inner) = inner.strip_suffix(')') else {
         errors.push(ConfigError::InvalidBinding {
             src: ctx.src.clone(),
@@ -510,9 +506,7 @@ fn parse_repeat_call(
         return None;
     }
 
-    let Some(binding) = parse_remap_keybinding(&args[0], span, errors, ctx) else {
-        return None;
-    };
+    let binding = parse_remap_keybinding(&args[0], span, errors, ctx)?;
 
     let Ok(count) = args[1].parse::<u32>() else {
         errors.push(ConfigError::InvalidBinding {

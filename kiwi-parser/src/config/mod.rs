@@ -17,7 +17,7 @@ use crate::{
         utils::MODIFIER_SUGGESTIONS,
     },
     key::{KeyBinding, Modifiers},
-    layout::{resolve_layout, suggest_layout_fuzzy},
+    layout::{LayoutResolver, UnvalidatedLayoutResolver},
 };
 use miette::{NamedSource, Report, SourceSpan};
 use std::{collections::HashMap, path::PathBuf};
@@ -51,6 +51,14 @@ pub struct ValidationContext<'a> {
 }
 
 pub fn parse_config(raw_toml: &str, path: PathBuf) -> Result<Config, Report> {
+    parse_config_with_layout_resolver(raw_toml, path, &UnvalidatedLayoutResolver)
+}
+
+pub fn parse_config_with_layout_resolver(
+    raw_toml: &str,
+    path: PathBuf,
+    layout_resolver: &dyn LayoutResolver,
+) -> Result<Config, Report> {
     let src = NamedSource::new(path.to_str().unwrap(), raw_toml.to_string());
 
     // 1. Handle TOML Syntax errors (like duplicate keys)
@@ -95,7 +103,7 @@ pub fn parse_config(raw_toml: &str, path: PathBuf) -> Result<Config, Report> {
             layout_val.span.end - layout_val.span.start,
         );
         if let Some(l_str) = layout_val.as_str() {
-            match resolve_layout(l_str) {
+            match layout_resolver.resolve(l_str) {
                 Some(resolved_id) => {
                     layout = Some(resolved_id);
                 }
@@ -104,7 +112,8 @@ pub fn parse_config(raw_toml: &str, path: PathBuf) -> Result<Config, Report> {
                         src: src.clone(),
                         layout: l_str.to_string(),
                         span: l_span,
-                        suggestion: suggest_layout_fuzzy(l_str)
+                        suggestion: layout_resolver
+                            .suggest(l_str)
                             .map(|s| format!("Did you mean `{}`?", s)),
                     });
                 }

@@ -130,9 +130,7 @@ fn parse_keybinding_inner(
     // 4. Construction
     match resolved_key {
         Some(key) => {
-            if is_remap_target
-                && key.is_media_key()
-                && resolved_mods.contains(Modifiers::FUNCTION)
+            if is_remap_target && key.is_media_key() && resolved_mods.contains(Modifiers::FUNCTION)
             {
                 errors.push(ConfigError::InvalidBinding {
                     src: ctx.src.clone(),
@@ -313,13 +311,8 @@ mod tests {
         let context = ctx(&src, &modifier_map);
         let mut errors = Vec::new();
 
-        let parsed = parse_keybinding(
-            "fn+j",
-            SourceSpan::new(0.into(), 4),
-            &mut errors,
-            &context,
-        )
-        .expect("binding should parse");
+        let parsed = parse_keybinding("fn+j", SourceSpan::new(0.into(), 4), &mut errors, &context)
+            .expect("binding should parse");
 
         assert_eq!(parsed.key, Key::Char('j'));
         assert!(parsed.modifiers.contains(Modifiers::FUNCTION));
