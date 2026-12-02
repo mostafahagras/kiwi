@@ -72,7 +72,9 @@ pub fn spawn_control_server(state: ControlState) -> Result<(), CliError> {
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
-                        if let Err(err) = handle_client(stream, &state) {
+                        // This server thread has no AppKit run loop to drain temporary objects.
+                        let result = objc2::rc::autoreleasepool(|_| handle_client(stream, &state));
+                        if let Err(err) = result {
                             error!("control client error: {err}");
                         }
                     }

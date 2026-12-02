@@ -5,7 +5,7 @@ use crate::{
     event_tap::{CGEventTap, CGEventType},
     input::USER_DATA,
 };
-use objc2::rc::autoreleasepool;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObject, Sel};
 use objc2::{ClassType, class, msg_send, sel};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
@@ -216,7 +216,7 @@ fn update_focused_app_from_frontmost_application() {
 }
 
 extern "C" fn handle_notification(_this: *mut AnyObject, _sel: Sel, notification: *mut AnyObject) {
-    unsafe {
+    autoreleasepool(|_| unsafe {
         let user_info: *mut AnyObject = msg_send![notification, userInfo];
         if user_info.is_null() {
             return;
@@ -225,7 +225,7 @@ extern "C" fn handle_notification(_this: *mut AnyObject, _sel: Sel, notification
         let app: *mut AnyObject =
             msg_send![user_info, objectForKey: ns_string!("NSWorkspaceApplicationKey")];
         update_focused_app(app);
-    }
+    });
 }
 
 fn focus_observer_class() -> &'static AnyClass {
@@ -254,10 +254,12 @@ pub fn init_focus_observer() {
         update_focused_app_from_frontmost_application();
 
         // Create/reuse FocusObserver class and instance.
-        let observer_instance: *mut AnyObject = msg_send![focus_observer_class(), new];
-        if observer_instance.is_null() {
+        // Own the +1 result until registration succeeds, including early returns.
+        let Some(observer_instance): Option<Retained<AnyObject>> =
+            msg_send![focus_observer_class(), new]
+        else {
             return;
-        }
+        };
 
         // Register for workspace app activation notifications.
         let ns_workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
@@ -270,14 +272,23 @@ pub fn init_focus_observer() {
             return;
         }
 
+        let observer_ptr = Retained::as_ptr(&observer_instance);
         let _: () = msg_send![notification_center,
-            addObserver: observer_instance,
+            addObserver: observer_ptr,
             selector: sel!(handleNotification:),
             name: ns_string!("NSWorkspaceDidActivateApplicationNotification"),
             object: std::ptr::null_mut::<AnyObject>()
         ];
 
-        let _ = FOCUS_OBSERVER.set(observer_instance as usize);
+        if FOCUS_OBSERVER.set(observer_ptr as usize).is_ok() {
+            // Notification callbacks require the observer for the daemon's
+            // lifetime. Keep this retain alongside the process-wide pointer.
+            let _ = Retained::into_raw(observer_instance);
+        } else {
+            // A concurrent initialization won the race. Unregister our
+            // observer before its retained object is dropped.
+            let _: () = msg_send![notification_center, removeObserver: observer_ptr];
+        }
     });
 
     start_annotated_session_focus_tap();

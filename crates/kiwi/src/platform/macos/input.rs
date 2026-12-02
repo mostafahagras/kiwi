@@ -234,6 +234,12 @@ fn is_virtual_system_key(key: &Key) -> bool {
 }
 
 pub fn send_key_combination(combo: &KeyBinding) {
+    // Repeated media-key actions create autoreleased AppKit events. Drain each
+    // combination rather than keeping them until the surrounding action ends.
+    objc2::rc::autoreleasepool(|_| send_key_combination_inner(combo));
+}
+
+fn send_key_combination_inner(combo: &KeyBinding) {
     if let Some(code) = media_keycode(&combo.key) {
         press_media_key(code, combo.modifiers);
         return;

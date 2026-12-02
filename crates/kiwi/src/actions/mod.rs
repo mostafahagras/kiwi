@@ -8,6 +8,11 @@ use tracing::{debug, error, info};
 pub(crate) use window::WindowHistory;
 
 pub(crate) fn execute(commands: &ActionCommands, windows: &WindowHistory, action: &Action) {
+    // Drain temporary Objective-C objects between steps in long action sequences.
+    objc2::rc::autoreleasepool(|_| execute_one(commands, windows, action));
+}
+
+fn execute_one(commands: &ActionCommands, windows: &WindowHistory, action: &Action) {
     match action {
         Action::Shell(command) => {
             info!("Executing shell command: {command}");

@@ -1,4 +1,5 @@
 use core::ffi::c_void;
+use objc2::rc::autoreleasepool;
 use objc2_core_foundation::{CFMachPort, CFRetained};
 use objc2_core_graphics::{CGEvent, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement};
 use std::ptr::{self, NonNull};
@@ -35,13 +36,15 @@ unsafe extern "C-unwind" fn cg_event_tap_callback_internal(
         return event.as_ptr();
     };
 
-    match callback(proxy, event_type, event_ref) {
+    // Event taps may run on a long-lived thread whose outer pool is never
+    // drained. Bound temporary AppKit objects to this callback invocation.
+    autoreleasepool(|_| match callback(proxy, event_type, event_ref) {
         CallbackResult::Keep => event.as_ptr(),
         CallbackResult::Drop => ptr::null_mut(),
         // The callback contract transfers the replacement event pointer to
         // CoreGraphics, so intentionally consume its +1 retain here.
         CallbackResult::Replace(new_event) => CFRetained::into_raw(new_event).as_ptr(),
-    }
+    })
 }
 
 fn event_type_from_raw(raw: u32) -> Option<CGEventType> {
@@ -142,5 +145,51 @@ impl<'tap_life> CGEventTap<'tap_life> {
 impl Drop for CGEventTap<'_> {
     fn drop(&mut self) {
         self.mach_port.invalidate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CGEventTapCallbackFn, CGEventType, CallbackResult, cg_event_tap_callback_internal,
+    };
+    use objc2::rc::{Retained, Weak, autoreleasepool};
+    use objc2::runtime::NSObject;
+    use objc2_core_graphics::CGEvent;
+    use std::cell::RefCell;
+    use std::ptr::{self, NonNull};
+
+    #[test]
+    fn callback_releases_autoreleased_objects_before_returning() {
+        autoreleasepool(|_| {
+            let released = RefCell::new(None);
+            let mut callback: CGEventTapCallbackFn<'_> = Box::new(|_, _, _| {
+                let object = NSObject::new();
+                *released.borrow_mut() = Some(Weak::from_retained(&object));
+                let _ = Retained::autorelease_ptr(object);
+                CallbackResult::Keep
+            });
+            let event = CGEvent::new(None).expect("create a test event");
+            let event_ptr = NonNull::from(event.as_ref());
+            // SAFETY: the event and callback remain alive throughout the synchronous call.
+            let result = unsafe {
+                cg_event_tap_callback_internal(
+                    ptr::null_mut(),
+                    CGEventType::KeyDown,
+                    event_ptr,
+                    (&mut callback as *mut CGEventTapCallbackFn<'_>).cast(),
+                )
+            };
+            assert_eq!(result, event_ptr.as_ptr());
+            assert!(
+                released
+                    .borrow()
+                    .as_ref()
+                    .expect("callback ran")
+                    .load()
+                    .is_none(),
+                "each callback must drain its own autorelease pool"
+            );
+        });
     }
 }

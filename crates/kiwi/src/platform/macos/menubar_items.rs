@@ -6,7 +6,7 @@ use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWork
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
 use search::{MenuPathCandidate, display_path, match_menu_candidates, normalize_component};
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -37,10 +37,71 @@ struct MenuEntry {
     candidate: MenuPathCandidate,
 }
 
-static MENU_PATH_CACHE: OnceLock<Mutex<HashMap<i32, Vec<MenuPathCandidate>>>> = OnceLock::new();
+// Limit retained menu data across apps; large or frequently restarted apps
+// must not cause the long-running daemon's cache to grow without bound.
+const MAX_CACHED_APPS: usize = 32;
+const MAX_CACHED_BYTES: usize = 2 * 1024 * 1024;
 
-fn menu_path_cache() -> &'static Mutex<HashMap<i32, Vec<MenuPathCandidate>>> {
-    MENU_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct MenuPathCache {
+    entries: VecDeque<(i32, Vec<MenuPathCandidate>, usize)>,
+    retained_bytes: usize,
+}
+
+impl MenuPathCache {
+    fn get(&self, pid: i32) -> Option<&[MenuPathCandidate]> {
+        self.entries
+            .iter()
+            .find(|(cached_pid, _, _)| *cached_pid == pid)
+            .map(|(_, paths, _)| paths.as_slice())
+    }
+
+    fn insert(&mut self, pid: i32, paths: Vec<MenuPathCandidate>) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(cached_pid, _, _)| *cached_pid == pid)
+        {
+            let (_, _, size) = self
+                .entries
+                .remove(index)
+                .expect("matching cache entry exists");
+            self.retained_bytes -= size;
+        }
+        let mut size = paths
+            .capacity()
+            .saturating_mul(std::mem::size_of::<MenuPathCandidate>());
+        for candidate in &paths {
+            size = size.saturating_add(
+                candidate
+                    .path
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            );
+            for title in &candidate.path {
+                size = size.saturating_add(title.capacity());
+            }
+        }
+        if size > MAX_CACHED_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_CACHED_APPS
+            || self.retained_bytes.saturating_add(size) > MAX_CACHED_BYTES
+        {
+            let Some((_, _, old_size)) = self.entries.pop_front() else {
+                break;
+            };
+            self.retained_bytes -= old_size;
+        }
+        self.retained_bytes += size;
+        self.entries.push_back((pid, paths, size));
+    }
+}
+
+static MENU_PATH_CACHE: OnceLock<Mutex<MenuPathCache>> = OnceLock::new();
+
+fn menu_path_cache() -> &'static Mutex<MenuPathCache> {
+    MENU_PATH_CACHE.get_or_init(|| Mutex::new(MenuPathCache::default()))
 }
 
 fn copy_attribute_value(element: &AXUIElement, attribute: &CFString) -> Option<CFRetained<CFType>> {
@@ -416,40 +477,58 @@ pub fn click(action: &MenubarAction) -> Result<(), String> {
         }
     }
 
-    let pid = app.processIdentifier();
-    for refresh in [false, true] {
-        let candidates = if refresh {
-            let paths = collect_menu_candidates(&menu_bar, &[], 0);
-            menu_path_cache().lock().unwrap().insert(pid, paths.clone());
+    click_candidates(
+        menu_path_cache(),
+        app.processIdentifier(),
+        &app_name,
+        &action.item,
+        || collect_menu_candidates(&menu_bar, &[], 0),
+        |path| click_path(&app_name, &menu_bar, path),
+    )
+}
+
+fn click_candidates(
+    cache: &Mutex<MenuPathCache>,
+    pid: i32,
+    app_name: &str,
+    item: &[String],
+    mut refresh: impl FnMut() -> Vec<MenuPathCandidate>,
+    mut click: impl FnMut(&[String]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut refreshed_candidates = Vec::new();
+    for refresh_cache in [false, true] {
+        let candidates = if refresh_cache {
+            let paths = refresh();
+            cache
+                .lock()
+                .expect("menu path cache lock poisoned")
+                .insert(pid, paths.clone());
             paths
         } else {
-            menu_path_cache()
+            cache
                 .lock()
-                .unwrap()
-                .get(&pid)
-                .cloned()
+                .expect("menu path cache lock poisoned")
+                .get(pid)
+                .map(<[_]>::to_vec)
                 .unwrap_or_default()
         };
 
-        if candidates.is_empty() {
-            continue;
-        }
-        if let Ok(index) = match_menu_candidates(&candidates, &action.item, true)
-            && click_path(&app_name, &menu_bar, &candidates[index].path).is_ok()
+        if !candidates.is_empty()
+            && let Ok(index) = match_menu_candidates(&candidates, item, true)
+            && click(&candidates[index].path).is_ok()
         {
             return Ok(());
         }
+        if refresh_cache {
+            refreshed_candidates = candidates;
+        }
     }
 
-    let candidates = menu_path_cache()
-        .lock()
-        .unwrap()
-        .get(&pid)
-        .cloned()
-        .unwrap_or_default();
-    let index = match_menu_candidates(&candidates, &action.item, true)
-        .map_err(|e| format!("{e} in '{app_name}'"))?;
-    click_path(&app_name, &menu_bar, &candidates[index].path)
+    // An oversized menu may not be cached. Match against the fresh traversal
+    // so skipping the cache never loses the original ambiguity or error.
+    let index = match_menu_candidates(&refreshed_candidates, item, true)
+        .map_err(|error| format!("{error} in '{app_name}'"))?;
+    click(&refreshed_candidates[index].path)
 }
 
 pub fn show(action: &MenubarAction) -> Result<(), String> {
@@ -457,4 +536,146 @@ pub fn show(action: &MenubarAction) -> Result<(), String> {
     focus_app(&app);
     let (menu_bar, entries) = resolve_menu_entries(&app)?;
     show_entry(&app_name, &menu_bar, &entries, &action.item)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::{
+        MAX_CACHED_APPS, MAX_CACHED_BYTES, MenuPathCache, MenuPathCandidate, click_candidates,
+    };
+    use std::cell::Cell;
+    use std::sync::Mutex;
+
+    fn paths(title: String) -> Vec<MenuPathCandidate> {
+        vec![MenuPathCandidate {
+            path: vec![title],
+            has_submenu: false,
+        }]
+    }
+
+    #[test]
+    fn cache_evicts_old_entries_and_keeps_recent_app_paths() {
+        let mut cache = MenuPathCache::default();
+        for pid in 0..=MAX_CACHED_APPS {
+            cache.insert(pid as i32, paths(format!("item {pid}")));
+        }
+        assert!(cache.get(0).is_none(), "oldest app should be evicted");
+        assert_eq!(
+            cache.get(MAX_CACHED_APPS as i32).expect("newest app")[0].path,
+            vec![format!("item {MAX_CACHED_APPS}")]
+        );
+    }
+
+    #[test]
+    fn oversized_menu_is_not_retained() {
+        let mut cache = MenuPathCache::default();
+        cache.insert(1, paths("small".into()));
+        cache.insert(1, paths("x".repeat(MAX_CACHED_BYTES + 1)));
+        assert!(
+            cache.get(1).is_none(),
+            "oversized replacement must not retain stale data"
+        );
+    }
+    #[test]
+    fn oversized_menu_still_uses_fresh_candidates() {
+        let cache = Mutex::new(MenuPathCache::default());
+        let clicks = Cell::new(0);
+        let result = click_candidates(
+            &cache,
+            1,
+            "Example",
+            &["Copy".into()],
+            || {
+                vec![MenuPathCandidate {
+                    path: vec!["x".repeat(MAX_CACHED_BYTES + 1), "Copy".into()],
+                    has_submenu: false,
+                }]
+            },
+            |path| {
+                assert_eq!(path.last().map(String::as_str), Some("Copy"));
+                clicks.set(clicks.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(clicks.get(), 1);
+        assert!(cache.lock().expect("cache lock").get(1).is_none());
+    }
+
+    #[test]
+    fn oversized_menu_preserves_ambiguity_diagnostic() {
+        let cache = Mutex::new(MenuPathCache::default());
+        let result = click_candidates(
+            &cache,
+            1,
+            "Example",
+            &["Copy".into()],
+            || {
+                vec![
+                    MenuPathCandidate {
+                        path: vec!["x".repeat(MAX_CACHED_BYTES + 1), "Copy".into()],
+                        has_submenu: false,
+                    },
+                    MenuPathCandidate {
+                        path: vec!["Edit".into(), "Copy".into()],
+                        has_submenu: false,
+                    },
+                ]
+            },
+            |_| panic!("ambiguous paths must not be clicked"),
+        );
+        let error = result.expect_err("ambiguous path must fail");
+        assert!(error.contains("ambiguous"));
+        assert!(error.contains("Edit > Copy"));
+        assert!(cache.lock().expect("cache lock").get(1).is_none());
+    }
+    #[test]
+    fn cached_match_is_used_without_refreshing() {
+        let mut cached = MenuPathCache::default();
+        cached.insert(4, paths("Copy".into()));
+        let cache = Mutex::new(cached);
+        let clicks = Cell::new(0);
+        let result = click_candidates(
+            &cache,
+            4,
+            "Example",
+            &["Copy".into()],
+            || panic!("a matching cache entry should avoid traversal"),
+            |path| {
+                assert_eq!(path, &["Copy"]);
+                clicks.set(clicks.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[test]
+    fn stale_cache_refreshes_and_clicks_the_new_path() {
+        let mut cached = MenuPathCache::default();
+        cached.insert(4, paths("Old".into()));
+        let cache = Mutex::new(cached);
+        let refreshes = Cell::new(0);
+        let result = click_candidates(
+            &cache,
+            4,
+            "Example",
+            &["Copy".into()],
+            || {
+                refreshes.set(refreshes.get() + 1);
+                paths("Copy".into())
+            },
+            |path| {
+                assert_eq!(path, &["Copy"]);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(refreshes.get(), 1);
+        assert_eq!(
+            cache.lock().expect("cache lock").get(4).expect("cached")[0].path,
+            vec!["Copy"]
+        );
+    }
 }

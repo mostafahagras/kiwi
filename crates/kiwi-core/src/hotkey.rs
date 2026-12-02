@@ -363,12 +363,14 @@ impl HotkeyManager {
         };
 
         if !is_down {
+            let was_active = self.active_activations.remove(&step);
+            self.forget_released_key(&step.key);
             if self.pending_deactivate_release.as_ref() == Some(&step) {
                 self.pending_deactivate_release = None;
                 return ProcessResult::consume(None);
             }
 
-            if self.active_activations.remove(&step) {
+            if was_active {
                 return ProcessResult::consume(None);
             }
         }
@@ -462,6 +464,13 @@ impl HotkeyManager {
         }
 
         ProcessResult::consume(None)
+    }
+
+    pub(crate) fn forget_released_key(&mut self, key: &Key) {
+        // Modifiers can be released before the base key, or a pass/swallow
+        // mode can intercept its release before the hotkey state machine sees it.
+        self.observed_downs.retain(|down| &down.key != key);
+        self.active_activations.retain(|active| &active.key != key);
     }
 
     /// Process a system event that represents a complete press rather than a
@@ -727,6 +736,77 @@ mod tests {
             timeout_ms: timeout,
             deactivate: None,
         }
+    }
+
+    #[test]
+    fn intercepted_key_release_clears_previously_tracked_press() {
+        use crate::KeyBinding;
+        use crate::input::{IncomingKeyEvent, InputEngine, InterceptState, KeyTransition};
+
+        let mut manager = HotkeyManager::new();
+        manager.bind(vec![step('a')], None, Action::Reload);
+        let mut engine = InputEngine::new(manager);
+        let now = Instant::now();
+        engine.process(
+            now,
+            IncomingKeyEvent::Transition {
+                key: Key::Char('a'),
+                transition: KeyTransition::Down,
+            },
+            Modifiers::NONE,
+            "",
+        );
+        assert!(engine.activate_intercept(
+            InterceptState::Pass,
+            KeyBinding {
+                key: Key::Esc,
+                modifiers: Modifiers::NONE
+            }
+        ));
+        engine.process(
+            now,
+            IncomingKeyEvent::Transition {
+                key: Key::Char('a'),
+                transition: KeyTransition::Up,
+            },
+            Modifiers::NONE,
+            "",
+        );
+        assert!(
+            engine.hotkeys().observed_downs.is_empty(),
+            "release during interception must clear pressed state"
+        );
+        assert!(
+            engine.hotkeys().active_activations.is_empty(),
+            "release during interception must clear active bindings"
+        );
+    }
+
+    #[test]
+    fn released_keys_do_not_retain_stale_modifier_combinations() {
+        let mut manager = HotkeyManager::new();
+        let now = Instant::now();
+        let binding = HotkeyStep::new(Key::Char('a'), Modifiers::COMMAND);
+        manager.bind(vec![binding], None, Action::Reload);
+
+        let down = manager.process(now, Key::Char('a'), Modifiers::COMMAND, true, "");
+        assert!(down.handled, "configured binding should be intercepted");
+        manager.process(now, Key::Char('a'), Modifiers::NONE, false, "");
+
+        for code in 0x400..0x500 {
+            let key = Key::Char(char::from_u32(code).expect("valid test character"));
+            manager.process(now, key.clone(), Modifiers::SHIFT, true, "");
+            manager.process(now, key, Modifiers::NONE, false, "");
+        }
+
+        assert!(
+            manager.observed_downs.is_empty(),
+            "released keys must not remain in the observed-key set"
+        );
+        assert!(
+            manager.active_activations.is_empty(),
+            "released bindings must not remain active"
+        );
     }
 
     #[test]

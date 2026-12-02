@@ -110,6 +110,9 @@ impl InputEngine {
         for &transition in transitions {
             let is_down = transition == KeyTransition::Down;
             if let Some(mode) = &mut self.intercept {
+                if !is_down {
+                    self.hotkeys.forget_released_key(key);
+                }
                 if is_down && mode.exit.key == *key && mode.exit.modifiers == modifiers {
                     mode.awaiting_exit_key_up = true;
                     dropped = true;

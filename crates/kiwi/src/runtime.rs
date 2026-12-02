@@ -38,7 +38,9 @@ impl ActionExecutor {
             .spawn(move || {
                 while let Ok(action) = receiver.recv() {
                     worker_depth.fetch_sub(1, Ordering::SeqCst);
-                    if !execute(action) {
+                    // Worker threads do not receive AppKit's automatic run-loop pools.
+                    let should_continue = objc2::rc::autoreleasepool(|_| execute(action));
+                    if !should_continue {
                         break;
                     }
                 }
@@ -298,6 +300,53 @@ mod tests {
             kiwi_core::hotkey::HotkeyManager::new(),
             PathBuf::from("test.toml"),
         )
+    }
+
+    #[test]
+    fn executor_drains_autoreleased_objects_between_actions() {
+        use objc2::rc::{Retained, Weak};
+        use objc2::runtime::NSObject;
+        use std::cell::RefCell;
+
+        thread_local! {
+            static OBJECT: RefCell<Option<Weak<NSObject>>> = const { RefCell::new(None) };
+        }
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let executor = ActionExecutor::start_with(move |action| {
+            match action {
+                Action::Reload => {
+                    let object = NSObject::new();
+                    OBJECT.with(|slot| *slot.borrow_mut() = Some(Weak::from_retained(&object)));
+                    let _ = Retained::autorelease_ptr(object);
+                }
+                Action::Quit => {
+                    let released = OBJECT.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .expect("weak object")
+                            .load()
+                            .is_none()
+                    });
+                    sender.send(released).expect("test receiver alive");
+                }
+                _ => unreachable!("unexpected test action"),
+            }
+            true
+        })
+        .expect("start test executor");
+        executor
+            .dispatch(Action::Reload)
+            .expect("queue object creation");
+        executor
+            .dispatch(Action::Quit)
+            .expect("queue release check");
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("release check"),
+            "autoreleased object must be released before the next action"
+        );
     }
 
     #[test]
