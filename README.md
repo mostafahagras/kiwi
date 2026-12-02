@@ -13,8 +13,9 @@ It intercepts key events globally and can:
 
 ## Workspace Layout
 
-- `./kiwi`: runtime library and thin CLI binary
-- `./kiwi-parser`: platform-independent config parser and validation
+- `./crates/kiwi-core`: platform-independent domain and input state machine
+- `./crates/kiwi-config`: configuration parser, validation, and compiler
+- `./crates/kiwi`: runtime daemon, macOS integration, and CLI
 
 See [`docs/architecture.md`](docs/architecture.md) for module boundaries,
 runtime ownership, and the reload contract.
@@ -77,7 +78,7 @@ kiwi install
 ```
 
 This runs the macOS bundle/launch-agent installer flow from
-`kiwi/src/cli/commands/install.rs`.
+`crates/kiwi/src/cli/commands/install.rs`.
 
 `kiwi ctl` talks to the running daemon over a local socket at `~/.kiwi/kiwi.sock`.
 
@@ -263,7 +264,9 @@ Layer target lookup rules:
 
 ### Snap Modes
 
-`Snap` names are case-insensitive and ignore spaces/underscores.
+`Snap` names are case-insensitive and ignore spaces/underscores. Snaps use the
+visible area of the display containing the focused window, accounting for the
+menu bar and Dock.
 
 - Full: `Maximize`, `AlmostMaximize`, `MaximizeWidth`, `MaximizeHeight`, `Fullscreen`, `Restore`
 - Halves: `LeftHalf`, `CenterHalf`, `RightHalf`, `TopHalf`, `MiddleHalf`, `BottomHalf`

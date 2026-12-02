@@ -1,4 +1,4 @@
 [workspace]
 resolver = "3"
-members = ["kiwi", "kiwi-parser"]
-default-members = ["kiwi"]
+members = ["crates/kiwi", "crates/kiwi-config", "crates/kiwi-core"]
+default-members = ["crates/kiwi"]

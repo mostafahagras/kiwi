@@ -1,62 +1,81 @@
-# Kiwi Architecture
+# Kiwi architecture
 
-Kiwi is split into a platform-independent configuration crate and a macOS
-runtime crate.
+Kiwi is a macOS application with a platform-independent input core. The
+workspace has three crates:
 
-## Configuration pipeline
+- `kiwi-core` owns keys, actions, selectors, compiled bindings, interception,
+  and the input state machine. It does not depend on TOML or macOS.
+- `kiwi-config` parses TOML and control bindings, reports diagnostics, validates
+  semantic conflicts, and compiles a configuration into `CompiledBindings`.
+- `kiwi` owns the CLI, daemon lifecycle, control socket, sequential action
+  worker, shell execution, and macOS integration.
 
-`kiwi-parser` parses TOML into validated domain types. It does not call macOS
-APIs. Host-specific keyboard-layout validation is supplied through the
-`LayoutResolver` interface. The runtime's `SystemLayoutResolver` provides the
-installed macOS layouts.
+Dependencies point from `kiwi` to the other crates and from `kiwi-config` to
+`kiwi-core`. `kiwi-config` re-exports domain types for existing callers.
 
-`hotkey::compiler` converts validated configuration into `HotkeyManager`, the
-state machine used for binding lookup and layers. The state machine has no
-menubar or control-socket dependencies. It reports layer changes through a
-revision counter.
+## Configuration and reload
 
-## Runtime ownership
+Startup, `kiwi check`, and reload use the same load-and-compile path. It parses
+TOML, checks the host's keyboard layouts, and compiles bindings. A `ReadyConfig`
+contains both startup settings and compiled bindings; the input state machine
+is initialized from those bindings with no active layers or held keys.
 
-`DaemonRuntime` is the single owner of mutable daemon state:
+Reload requests are serialized. A candidate is loaded before replacing the
+current state, so a parse or compilation error leaves bindings unchanged. Once
+loaded, the shell PATH cache is refreshed, the input owner installs a fresh
+state machine, and window restore history is cleared. Reload actions complete
+before the action worker moves on to the next action. Changes to `cwd`,
+keyboard layout, and menubar configuration still require a restart.
 
-- the hotkey state machine
-- pass/swallow interception state
-- saved window frames
-- the active config path
-- the action executor and queue depth
+## Input ownership and ordering
 
-The event tap, menubar, and control server share a `DaemonRuntime` handle. They
-do not maintain parallel copies of that state. Both control-socket and hotkey
-reloads use `DaemonRuntime::reload`.
+The main macOS run loop owns each `InputEngine`. The event tap calls it directly
+and synchronously obtains a keep/consume decision. Calls from the control or
+action worker dispatch to the main queue and wait for the input operation to
+finish. Input transitions, intercepted modes, layer changes, and replacement
+of bindings therefore have a single writer. The engine accepts a monotonic
+time argument and performs no platform operations.
 
-## Event and action flow
+Actions produced by an input transition are submitted to the unbounded action
+queue before that transition releases the input owner. A single worker runs
+queued actions and nested sequences in order. Shell and Accessibility work do
+not run in the event callback. Layer and interception actions synchronously
+request a state transition from the owner; the main thread never waits for the
+worker. Control `exec` reports whether the action was accepted, not whether it
+finished. Control status obtains layer and interception state in one snapshot.
 
-1. The macOS event tap decodes an event through `input::decode`.
-2. `DaemonRuntime` applies interception rules and asks `HotkeyManager` for an
-   action.
-3. Actions are queued to the owned executor so the event-tap callback remains
-   responsive.
-4. `actions` performs shell, input, window, layer, and menubar effects in
-   sequence.
+The layer deadline timer is owned by the application run loop independently
+of the menu-bar item's visibility. Menu-bar refresh reflects current state; it
+does not own the timer's lifetime.
 
-Pure window geometry lives in `window::layout`; Accessibility calls remain in
-the macOS window modules. Input decoding/keycode mapping is separated from
-event synthesis, and pure menubar-path matching is separated from AX traversal.
+## Actions and macOS
 
-## Reload contract
+`actions` executes the domain `Action` values using state commands, shell
+context, and window history rather than holding the daemon runtime. The
+window action component owns saved frames. The shell context is owned by the
+daemon and shared with reload and the action worker.
 
-Reload rebuilds bindings, app selectors, and layers, refreshes the shell PATH
-cache, and clears saved window frames. Process working directory, selected
-keyboard layout, and menubar configuration are startup settings and require a
-daemon restart.
+`platform/macos` contains event taps, keyboard decoding and synthesis, focus
+observation, Accessibility, display/window handling, menu traversal, layout
+translation, and run-loop UI integration. Core code does not import those
+modules. The control wire format is decoded into validated application commands before
+execution. Binding batches are validated as a whole, before any input is sent.
+
+Some platform objects remain thread-local or process-global because their
+Objective-C callbacks and main-thread lifetime are managed by macOS. They are
+localized in the macOS integration; their teardown and an end-to-end UI test
+suite remain follow-up work.
 
 ## Verification
 
-The required local checks mirror CI:
-
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
-cargo build --workspace --release
+cargo doc --workspace --no-deps
 ```
+
+Core and configuration tests are platform-independent. The run-loop smoke test
+exercises real main-queue dispatch on macOS. Real event taps, input synthesis,
+Accessibility, focus changes, snapping across physical monitors, and the
+menubar still need interactive macOS integration testing and permissions.
