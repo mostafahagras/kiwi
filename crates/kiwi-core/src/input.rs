@@ -138,25 +138,25 @@ impl InputEngine {
             };
         }
         let revision = self.hotkeys.layer_revision();
-        let results = match incoming {
+        let (handled, actions) = match incoming {
             IncomingKeyEvent::Transition { key, transition } => {
-                vec![self.hotkeys.process(
+                let result = self.hotkeys.process(
                     now,
                     key,
                     modifiers,
                     transition == KeyTransition::Down,
                     app,
-                )]
+                );
+                (result.handled, result.action.into_iter().collect())
             }
             IncomingKeyEvent::OneShot(key) => {
-                Vec::from(self.hotkeys.process_one_shot(now, key, modifiers, app))
+                let [down, up] = self.hotkeys.process_one_shot(now, key, modifiers, app);
+                (
+                    down.handled || up.handled,
+                    down.action.into_iter().chain(up.action).collect(),
+                )
             }
         };
-        let handled = results.iter().any(|result| result.handled);
-        let actions = results
-            .into_iter()
-            .filter_map(|result| result.action)
-            .collect();
         InputOutcome {
             disposition: if handled {
                 EventDisposition::Consume
@@ -195,6 +195,27 @@ mod tests {
             Action::Reload,
         );
         InputEngine::new(hotkeys)
+    }
+
+    #[test]
+    fn one_shot_dispatches_the_binding_and_releases_the_key() {
+        let mut hotkeys = HotkeyManager::new();
+        hotkeys.bind(
+            vec![HotkeyStep::new(Key::Power, Modifiers::NONE)],
+            None,
+            Action::Reload,
+        );
+        let mut engine = InputEngine::new(hotkeys);
+        for _ in 0..2 {
+            let outcome = engine.process(
+                Instant::now(),
+                IncomingKeyEvent::OneShot(Key::Power),
+                Modifiers::NONE,
+                "",
+            );
+            assert_eq!(outcome.disposition, EventDisposition::Consume);
+            assert_eq!(outcome.actions, vec![Action::Reload]);
+        }
     }
 
     #[test]
