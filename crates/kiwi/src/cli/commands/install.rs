@@ -10,6 +10,15 @@ use std::thread;
 use std::time::Duration;
 
 pub fn run() -> CliResult<()> {
+    let cargo_root = env::var_os("CARGO_INSTALL_ROOT")
+        .or_else(|| env::var_os("CARGO_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+        .ok_or_else(|| CliError::new("cannot resolve cargo install root: HOME is not set"))?;
+    run_with_source(&cargo_root.join("bin/kiwi"))
+}
+
+pub(super) fn run_with_source(cargo_bin: &Path) -> CliResult<()> {
     #[derive(Debug, PartialEq)]
     enum InstallMode {
         User,
@@ -51,22 +60,21 @@ pub fn run() -> CliResult<()> {
     let plist_path = launch_dir.join(format!("{SERVICE_LABEL}.plist"));
 
     // Find source binary
-    let cargo_bin = PathBuf::from(&home).join(".cargo/bin/kiwi");
     if !cargo_bin.exists() {
-        return Err(CliError::new(
-            "Source kiwi binary not found in ~/.cargo/bin. Run 'cargo install --path crates/kiwi --force' first.",
-        ));
+        return Err(CliError::new(format!(
+            "Source kiwi binary not found at {}. Run 'cargo install --path crates/kiwi --force' first.",
+            cargo_bin.display()
+        )));
     }
+
+    // Choose the identity before stopping the existing installation.
+    let identity = select_apple_development_identity(&app_path)?;
 
     // 3. Pre-install Cleanup
     println!("🧹 Cleaning up existing service and bundle...");
     let _ = Command::new("launchctl")
         .args(["bootout", &domain, plist_path.to_str().unwrap()])
         .output();
-    if log_dir.exists() {
-        fs::remove_dir_all(&log_dir)
-            .map_err(|e| CliError::new(format!("failed to clear old logs: {e}")))?;
-    }
     fs::create_dir_all(app_path.join("Contents/MacOS"))
         .map_err(|e| CliError::new(format!("failed to create app directory: {e}")))?;
     fs::create_dir_all(&log_dir)
@@ -74,7 +82,7 @@ pub fn run() -> CliResult<()> {
 
     // 4. COPY Binary (Crucial: replaces the symlink)
     println!("📦 Copying binary into bundle...");
-    fs::copy(&cargo_bin, &exec_dest)
+    fs::copy(cargo_bin, &exec_dest)
         .map_err(|e| CliError::new(format!("failed to copy binary: {e}")))?;
 
     // 5. Fix Permissions & Strip Quarantine
@@ -105,21 +113,23 @@ pub fn run() -> CliResult<()> {
     .map_err(|e| CliError::new(format!("failed to write launch plist: {e}")))?;
 
     // 7. Sign App Bundle
-    sign_app_bundle(&app_path)?;
+    sign_app_bundle(&app_path, &identity)?;
 
     // 8. Bootstrap
     println!("⚡ Bootstrapping service...");
-    Command::new("launchctl")
+    let status = Command::new("launchctl")
         .args(["bootstrap", &domain, plist_path.to_str().unwrap()])
         .status()
         .map_err(|e| CliError::new(format!("failed to bootstrap service: {e}")))?;
+    if !status.success() {
+        return Err(CliError::new(format!(
+            "launchctl bootstrap failed with {status}"
+        )));
+    }
 
     // 9. Reactive Monitoring Loop
-    let mut attempts = 0;
-    let max_attempts = 2;
-
-    while attempts < max_attempts {
-        println!("⏳ Verifying service health (Attempt {})...", attempts + 1);
+    for attempt in 1..=3 {
+        println!("⏳ Verifying service health (Attempt {attempt})...");
         thread::sleep(Duration::from_secs(2)); // Give it a moment to start/fail
 
         if is_service_running(SERVICE_LABEL, &domain)
@@ -128,28 +138,11 @@ pub fn run() -> CliResult<()> {
             println!("✅ Kiwi is running with valid permissions!");
             return Ok(());
         }
-
-        println!("⚠️  Kiwi failed to stay running. Likely missing Accessibility permissions.");
-
-        // Open settings and WAIT for the user to close the window
-        open_settings_and_wait();
-
-        thread::sleep(Duration::from_secs(2));
-
-        // Tell launchctl to try again immediately
-        println!("🔄 Retrying service...");
-        let _ = Command::new("launchctl")
-            .args(["kickstart", "-p", &format!("{domain}/{SERVICE_LABEL}")])
-            .status();
-
-        attempts += 1;
     }
-
-    eprintln!(
-        "❌ Failed to start Kiwi after {} attempts. Please check permissions manually.",
-        max_attempts
-    );
-    Ok(())
+    Err(CliError::new(format!(
+        "Kiwi did not start; check {} and Accessibility permissions",
+        stderr_log.display()
+    )))
 }
 
 fn is_service_running(label: &str, domain: &str) -> Result<bool, std::io::Error> {
@@ -158,27 +151,16 @@ fn is_service_running(label: &str, domain: &str) -> Result<bool, std::io::Error>
         .output()?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // If the state is 'active' and there is a 'pid', it's running.
-    // If it says 'last exit code = [some error]', it's failing.
-    Ok(stdout.contains("state = active") && stdout.contains("pid ="))
+    Ok(output.status.success() && service_is_running(&stdout))
 }
 
-fn open_settings_and_wait() {
-    println!(
-        "📢 Opening Accessibility settings. Please enable 'Kiwi' and then CLOSE the Settings window to continue."
-    );
-
-    // Using '-W' with 'open' makes the command block until the app is closed
-    let _ = Command::new("open")
-        .args([
-            "-W",
-            "-a",
-            "System Settings",
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-        ])
-        .status();
-
-    println!("🔍 Settings window closed. Resuming...");
+fn service_is_running(stdout: &str) -> bool {
+    stdout.lines().any(|line| line.trim() == "state = running")
+        && stdout.lines().any(|line| {
+            line.trim()
+                .strip_prefix("pid = ")
+                .is_some_and(|pid| pid.parse::<u32>().is_ok_and(|pid| pid > 0))
+        })
 }
 fn get_uid() -> Result<String, std::io::Error> {
     let output = Command::new("id").arg("-u").output()?;
@@ -222,9 +204,8 @@ fn generate_launch_plist(id: &str, exec: &Path, out: &Path, err: &Path) -> Strin
     )
 }
 
-fn sign_app_bundle(app_path: &Path) -> CliResult<()> {
+fn sign_app_bundle(app_path: &Path, identity: &str) -> CliResult<()> {
     println!("✍️  Signing app bundle...");
-    let identity = select_apple_development_identity()?;
     let app = app_path
         .to_str()
         .ok_or_else(|| CliError::new("app path contains invalid UTF-8"))?;
@@ -236,7 +217,7 @@ fn sign_app_bundle(app_path: &Path) -> CliResult<()> {
             "--options",
             "runtime",
             "--sign",
-            &identity,
+            identity,
             app,
         ])
         .status()
@@ -251,7 +232,7 @@ fn sign_app_bundle(app_path: &Path) -> CliResult<()> {
     Ok(())
 }
 
-fn select_apple_development_identity() -> CliResult<String> {
+fn select_apple_development_identity(app_path: &Path) -> CliResult<String> {
     let output = Command::new("security")
         .args(["find-identity", "-v", "-p", "codesigning"])
         .output()
@@ -280,6 +261,27 @@ fn select_apple_development_identity() -> CliResult<String> {
         {
             let end = start + 1 + end_rel;
             identities.push(line[start + 1..end].to_string());
+        }
+    }
+
+    if app_path.exists()
+        && let Ok(output) = Command::new("codesign")
+            .args(["-d", "-vv"])
+            .arg(app_path)
+            .output()
+    {
+        let details = String::from_utf8_lossy(&output.stderr);
+        if let Some(authority) = details
+            .lines()
+            .find_map(|line| line.strip_prefix("Authority="))
+        {
+            let matching: Vec<_> = identities
+                .iter()
+                .filter(|identity| identity.as_str() == authority)
+                .collect();
+            if let [identity] = matching.as_slice() {
+                return Ok((*identity).clone());
+            }
         }
     }
 
@@ -314,5 +316,20 @@ fn select_apple_development_identity() -> CliResult<String> {
 
             Ok(identities[choice - 1].clone())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::service_is_running;
+
+    #[test]
+    fn recognizes_a_running_launchd_service() {
+        assert!(service_is_running("state = running\n    pid = 1402\n"));
+        assert!(!service_is_running("state = waiting\n    pid = 1402\n"));
+        assert!(!service_is_running(
+            "state = running\n    last exit code = 0\n"
+        ));
+        assert!(!service_is_running("state = running\n    pid = 0\n"));
     }
 }
