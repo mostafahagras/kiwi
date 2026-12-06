@@ -26,6 +26,7 @@ use utils::suggest_best_match;
 
 #[derive(Debug)]
 pub struct Config {
+    pub cursor_follows_focus: bool,
     pub cwd: String,
     pub layout: Option<String>,
     pub menubar: MenubarConfig,
@@ -78,6 +79,18 @@ pub fn parse_config_with_layout_resolver(
         .as_table()
         .ok_or_else(|| miette::miette!("Root is not a table"))?;
     let mut errors = Vec::new();
+
+    let mut cursor_follows_focus = false;
+    if let Some(value) = root.get("cursor_follows_focus") {
+        if let Some(enabled) = value.as_bool() {
+            cursor_follows_focus = enabled;
+        } else {
+            errors.push(ConfigError::InvalidCursorFollowsFocus {
+                src: src.clone(),
+                span: SourceSpan::new(value.span.start.into(), value.span.end - value.span.start),
+            });
+        }
+    }
 
     // --- Working Directory Validation ---
     let mut cwd = "$KIWI".to_string();
@@ -390,6 +403,7 @@ pub fn parse_config_with_layout_resolver(
     }
 
     let config = Config {
+        cursor_follows_focus,
         apps,
         cwd,
         global_binds,
@@ -633,6 +647,18 @@ tabs = ["Ghostty"]
             }
             _ => panic!("expected type action"),
         }
+    }
+
+    #[test]
+    fn cursor_follows_focus_config_validates() {
+        let parse = |source| super::parse_config(source, std::path::PathBuf::from("test.toml"));
+        assert!(!parse("").expect("default config").cursor_follows_focus);
+        assert!(
+            parse("cursor_follows_focus = true")
+                .expect("enabled config")
+                .cursor_follows_focus
+        );
+        assert!(parse("cursor_follows_focus = 'yes'").is_err());
     }
 
     #[test]

@@ -35,6 +35,68 @@ fn visible_bounds_on_main_thread(window: CGRect, mtm: MainThreadMarker) -> Optio
     choose_visible_bounds(window, screens)
 }
 
+/// Returns a destination within the visible portion of a window on another display.
+pub fn cursor_destination(window: CGRect, cursor: CGPoint) -> Option<CGPoint> {
+    let mut result = None;
+    DispatchQueue::main().exec_sync(|| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let screens = NSScreen::screens(mtm);
+        let Some(primary) = screens.iter().next() else {
+            return;
+        };
+        let frame = primary.frame();
+        let top = frame.origin.y + frame.size.height;
+        let screens: Vec<_> = screens
+            .iter()
+            .map(|screen| {
+                (
+                    appkit_to_accessibility(screen.frame(), top),
+                    appkit_to_accessibility(screen.visibleFrame(), top),
+                )
+            })
+            .collect();
+        result = destination_for_screens(window, cursor, &screens);
+    });
+    result
+}
+
+fn destination_for_screens(
+    window: CGRect,
+    cursor: CGPoint,
+    screens: &[(CGRect, CGRect)],
+) -> Option<CGPoint> {
+    fn intersection(a: CGRect, b: CGRect) -> Option<CGRect> {
+        let x = a.origin.x.max(b.origin.x);
+        let y = a.origin.y.max(b.origin.y);
+        let right = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+        let bottom = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+        (right > x && bottom > y)
+            .then(|| CGRect::new(CGPoint::new(x, y), CGSize::new(right - x, bottom - y)))
+    }
+    let (frame, visible) = screens
+        .iter()
+        .filter_map(|(frame, visible)| {
+            intersection(window, *frame)
+                .map(|overlap| (*frame, *visible, overlap.size.width * overlap.size.height))
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(a, b, _)| (a, b))?;
+    if cursor.x >= frame.origin.x
+        && cursor.x < frame.origin.x + frame.size.width
+        && cursor.y >= frame.origin.y
+        && cursor.y < frame.origin.y + frame.size.height
+    {
+        return None;
+    }
+    let overlap = intersection(window, visible)?;
+    Some(CGPoint::new(
+        overlap.origin.x + overlap.size.width / 2.0,
+        overlap.origin.y + overlap.size.height / 2.0,
+    ))
+}
+
 fn appkit_to_accessibility(rect: CGRect, primary_top: f64) -> CGRect {
     CGRect::new(
         CGPoint::new(
@@ -87,6 +149,35 @@ mod tests {
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+    }
+
+    #[test]
+    fn cursor_moves_to_visible_window_portion_only_on_another_display() {
+        use super::destination_for_screens;
+        let screens = [
+            (rect(0.0, 0.0, 100.0, 100.0), rect(0.0, 10.0, 100.0, 90.0)),
+            (
+                rect(100.0, 0.0, 100.0, 100.0),
+                rect(100.0, 10.0, 100.0, 90.0),
+            ),
+        ];
+        let window = rect(80.0, 0.0, 80.0, 40.0);
+        assert_eq!(
+            destination_for_screens(window, CGPoint::new(20.0, 20.0), &screens),
+            Some(CGPoint::new(130.0, 25.0))
+        );
+        assert_eq!(
+            destination_for_screens(window, CGPoint::new(120.0, 20.0), &screens),
+            None
+        );
+        assert_eq!(
+            destination_for_screens(
+                rect(300.0, 0.0, 10.0, 10.0),
+                CGPoint::new(20.0, 20.0),
+                &screens
+            ),
+            None
+        );
     }
 
     #[test]

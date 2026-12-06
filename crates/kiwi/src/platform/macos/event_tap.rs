@@ -51,12 +51,19 @@ fn event_type_from_raw(raw: u32) -> Option<CGEventType> {
     match raw {
         0 => Some(CGEventType::Null),
         1 => Some(CGEventType::LeftMouseDown),
+        2 => Some(CGEventType::LeftMouseUp),
         3 => Some(CGEventType::RightMouseDown),
+        4 => Some(CGEventType::RightMouseUp),
+        5 => Some(CGEventType::MouseMoved),
+        6 => Some(CGEventType::LeftMouseDragged),
+        7 => Some(CGEventType::RightMouseDragged),
         10 => Some(CGEventType::KeyDown),
         11 => Some(CGEventType::KeyUp),
         12 => Some(CGEventType::FlagsChanged),
         14 => Some(SYSTEM_DEFINED_EVENT_TYPE),
         25 => Some(CGEventType::OtherMouseDown),
+        26 => Some(CGEventType::OtherMouseUp),
+        27 => Some(CGEventType::OtherMouseDragged),
         _ => None,
     }
 }

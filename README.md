@@ -11,6 +11,10 @@ It intercepts key events globally and can:
 - switch into scoped key layers
 - temporarily pass/swallow input until an exit binding
 
+## Cursor follows focus
+
+Set `cursor_follows_focus = true` at the top level of your configuration to move the cursor into a newly focused window when it is on another display. It is disabled by default. Keyboard-driven app and window switches are supported; mouse activity cancels a pending move. Changes take effect on reload.
+
 ## Workspace Layout
 
 - `./crates/kiwi-core`: platform-independent domain and input state machine

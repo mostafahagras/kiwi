@@ -20,8 +20,10 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::ns_string;
 use std::ptr::NonNull;
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::thread;
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 pub struct FocusedWindowRef {
@@ -292,4 +294,118 @@ pub fn init_focus_observer() {
     });
 
     start_annotated_session_focus_tap();
+    start_cursor_follow_worker();
+}
+
+static CURSOR_FOLLOWS_FOCUS: AtomicBool = AtomicBool::new(false);
+static LAST_KEYBOARD_INPUT: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn set_cursor_follows_focus(enabled: bool) {
+    CURSOR_FOLLOWS_FOCUS.store(enabled, Ordering::SeqCst);
+    if let Ok(mut last) = LAST_KEYBOARD_INPUT.lock() {
+        *last = None;
+    }
+}
+
+pub fn record_keyboard_input() {
+    if CURSOR_FOLLOWS_FOCUS.load(Ordering::Relaxed)
+        && let Ok(mut last) = LAST_KEYBOARD_INPUT.lock()
+    {
+        *last = Some(Instant::now());
+    }
+}
+
+pub fn record_modifier_input() {
+    if let Ok(mut last) = LAST_KEYBOARD_INPUT.lock()
+        && last.is_some()
+    {
+        *last = Some(Instant::now());
+    }
+}
+
+pub fn record_mouse_input() {
+    if let Ok(mut last) = LAST_KEYBOARD_INPUT.lock() {
+        *last = None;
+    }
+}
+
+fn start_cursor_follow_worker() {
+    thread::spawn(|| {
+        use objc2_core_graphics::{
+            CGEventSource, CGEventSourceStateID, CGMouseButton, CGWarpMouseCursorPosition,
+        };
+        let mut previous_window = None;
+        let mut previous_cursor = None;
+        let mut was_enabled = false;
+        loop {
+            thread::sleep(Duration::from_millis(50));
+            if !CURSOR_FOLLOWS_FOCUS.load(Ordering::SeqCst) {
+                was_enabled = false;
+                continue;
+            }
+            autoreleasepool(|_| {
+                let Some(event) = CGEvent::new(None) else {
+                    return;
+                };
+                let cursor = CGEvent::location(Some(&event));
+                let mouse_moved = previous_cursor
+                    .is_some_and(|old: objc2_core_foundation::CGPoint| old != cursor);
+                let button_down = (0..32).any(|button| {
+                    CGEventSource::button_state(
+                        CGEventSourceStateID::CombinedSessionState,
+                        CGMouseButton(button),
+                    )
+                });
+                if (mouse_moved || button_down)
+                    && let Ok(mut last) = LAST_KEYBOARD_INPUT.lock()
+                {
+                    *last = None;
+                }
+                previous_cursor = Some(cursor);
+                let Some(window) = get_focused_window() else {
+                    return;
+                };
+                let changed = previous_window.is_some_and(|id| id != window.id);
+                previous_window = Some(window.id);
+                if !was_enabled {
+                    was_enabled = true;
+                    return;
+                }
+                let eligible = LAST_KEYBOARD_INPUT
+                    .lock()
+                    .ok()
+                    .and_then(|last| *last)
+                    .is_some_and(|time| time.elapsed() < Duration::from_secs(2));
+                if !changed || !eligible || button_down {
+                    return;
+                }
+                let Some(destination) = super::display::cursor_destination(window.frame, cursor)
+                else {
+                    return;
+                };
+                if !CURSOR_FOLLOWS_FOCUS.load(Ordering::SeqCst)
+                    || get_focused_window().is_none_or(|current| current.id != window.id)
+                {
+                    return;
+                }
+                if !LAST_KEYBOARD_INPUT
+                    .lock()
+                    .ok()
+                    .and_then(|last| *last)
+                    .is_some_and(|time| time.elapsed() < Duration::from_secs(2))
+                {
+                    return;
+                }
+                let Some(current) = CGEvent::new(None) else {
+                    return;
+                };
+                if CGEvent::location(Some(&current)) != cursor {
+                    return;
+                }
+                if CGWarpMouseCursorPosition(destination).0 == 0 {
+                    previous_cursor = Some(destination);
+                }
+            });
+        }
+    });
 }

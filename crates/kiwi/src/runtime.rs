@@ -81,6 +81,7 @@ impl Reload {
         info!("Reloading configuration...");
         let ready = crate::load_config_from_path(&self.config_path)
             .map_err(|error| format!("failed to load config: {error:?}"))?;
+        crate::window::focused::set_cursor_follows_focus(ready.config.cursor_follows_focus);
         self.shell.refresh_path_cache();
         self.manager
             .with(move |engine| engine.replace_hotkeys(ready.bindings.into_hotkey_manager()));

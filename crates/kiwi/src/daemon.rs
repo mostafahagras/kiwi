@@ -55,6 +55,7 @@ pub fn run_daemon(config_path_override: Option<PathBuf>, log_args: LogArgs) -> C
         ));
     }
 
+    crate::window::focused::set_cursor_follows_focus(config.cursor_follows_focus);
     thread::spawn(init_focus_observer);
 
     if let Some(layout_id) = &config.layout {
@@ -85,6 +86,14 @@ pub fn run_daemon(config_path_override: Option<PathBuf>, log_args: LogArgs) -> C
         vec![
             CGEventType::KeyDown,
             CGEventType::KeyUp,
+            CGEventType::FlagsChanged,
+            CGEventType::MouseMoved,
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+            CGEventType::OtherMouseDown,
+            CGEventType::LeftMouseDragged,
+            CGEventType::RightMouseDragged,
+            CGEventType::OtherMouseDragged,
             SYSTEM_DEFINED_EVENT_TYPE,
         ],
         move |_proxy, type_, event| {
@@ -94,6 +103,26 @@ pub fn run_daemon(config_path_override: Option<PathBuf>, log_args: LogArgs) -> C
                 return CallbackResult::Keep;
             }
 
+            if matches!(
+                type_,
+                CGEventType::MouseMoved
+                    | CGEventType::LeftMouseDown
+                    | CGEventType::RightMouseDown
+                    | CGEventType::OtherMouseDown
+                    | CGEventType::LeftMouseDragged
+                    | CGEventType::RightMouseDragged
+                    | CGEventType::OtherMouseDragged
+            ) {
+                crate::window::focused::record_mouse_input();
+                return CallbackResult::Keep;
+            }
+            if type_ == CGEventType::FlagsChanged {
+                crate::window::focused::record_modifier_input();
+                return CallbackResult::Keep;
+            }
+            if type_ == CGEventType::KeyDown {
+                crate::window::focused::record_keyboard_input();
+            }
             let flags = CGEvent::flags(Some(event));
             let incoming = match type_ {
                 CGEventType::KeyDown | CGEventType::KeyUp => {

@@ -1,3 +1,6 @@
+# Move the cursor to focused windows on other displays.
+cursor_follows_focus = false
+
 cwd = "$KIWI"
 
 [mods]

@@ -16,6 +16,14 @@ pub struct MultiConfigError {
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum ConfigError {
+    #[error("cursor_follows_focus must be a boolean")]
+    #[diagnostic(code(config::invalid_cursor_follows_focus))]
+    InvalidCursorFollowsFocus {
+        #[source_code]
+        src: NamedSource<String>,
+        #[label("expected true or false")]
+        span: SourceSpan,
+    },
     #[error("TOML Syntax Error")]
     #[diagnostic(code(config::syntax_error))]
     Syntax {
