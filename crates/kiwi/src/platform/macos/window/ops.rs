@@ -3,7 +3,10 @@ use objc2_application_services::{AXError, AXValue, AXValueType};
 use objc2_core_foundation::{CFRetained, CFString, CFType, CGPoint, CGSize};
 use std::ptr::NonNull;
 
-fn set_position(window_ref: &super::focused::FocusedWindowRef, position: CGPoint) -> bool {
+pub(crate) fn set_position(
+    window_ref: &super::focused::FocusedWindowRef,
+    position: CGPoint,
+) -> bool {
     let value = unsafe {
         AXValue::new(
             AXValueType::CGPoint,
@@ -24,7 +27,7 @@ fn set_position(window_ref: &super::focused::FocusedWindowRef, position: CGPoint
     }
 }
 
-fn set_size(window_ref: &super::focused::FocusedWindowRef, size: CGSize) -> bool {
+pub(crate) fn set_size(window_ref: &super::focused::FocusedWindowRef, size: CGSize) -> bool {
     let value = unsafe {
         AXValue::new(
             AXValueType::CGSize,

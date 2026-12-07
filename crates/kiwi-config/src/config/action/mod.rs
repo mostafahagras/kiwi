@@ -4,7 +4,7 @@ use crate::config::{
     error::ConfigError,
 };
 use crate::key::{KeyBinding, Modifiers};
-pub use kiwi_core::{Action, LayerTargetScope, MenubarAction, Resize, Snap};
+pub use kiwi_core::{Action, Destination, LayerTargetScope, MenubarAction, Resize, Snap};
 use miette::{NamedSource, SourceSpan};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -315,6 +315,32 @@ fn parse_single_action_string(
     {
         let payload = payload.trim();
         match prefix {
+            "space" | "window" => {
+                let fields: Vec<_> = payload.split(':').collect();
+                let target = |name| match name {
+                    "first" => Some(Destination::First),
+                    "last" => Some(Destination::Last),
+                    "next" => Some(Destination::Next),
+                    "previous" => Some(Destination::Previous),
+                    _ => None,
+                };
+                let parsed = match (prefix, fields.as_slice()) {
+                    ("space", [dest]) => target(dest).map(Action::Space),
+                    ("window", ["space", dest]) => target(dest).map(Action::WindowSpace),
+                    ("window", ["space", dest, "follow"]) => {
+                        target(dest).map(Action::WindowSpaceFollow)
+                    }
+                    ("window", ["display", dest]) => target(dest).map(Action::WindowDisplay),
+                    _ => None,
+                };
+                if parsed.is_none() {
+                    errors.push(ConfigError::InvalidBinding {
+                        src: ctx.src.clone(), raw: raw_value.to_string(), span,
+                        message: "expected space:<target>, window:space:<target>[:follow], or window:display:<target>; target is first, last, next, or previous".into(),
+                    });
+                }
+                parsed
+            }
             "shell" => Some(Action::Shell(payload.to_string())),
             "remap" => parse_remap_keybinding(payload, span, errors, ctx).map(Action::Remap),
             "type" => Some(Action::Type(payload.to_string())),
@@ -373,7 +399,7 @@ fn parse_single_action_string(
                     src: ctx.src.clone(),
                     found: prefix.to_string(),
                     span,
-                    help: "Valid prefixes: shell, remap, type, snap, resize, sleep, swallow, pass, menubar, layer".into(),
+                    help: "Valid prefixes: shell, remap, type, snap, resize, window, space, sleep, swallow, pass, menubar, layer".into(),
                 });
                 None
             }
@@ -507,4 +533,52 @@ pub fn parse_action_str(raw: &str) -> Result<Action, String> {
     }
 
     Ok(action)
+}
+
+#[cfg(test)]
+mod window_action_tests {
+    use super::{Action, Destination, parse_action_str};
+
+    #[test]
+    fn parses_window_move_actions() {
+        for (name, destination) in [
+            ("first", Destination::First),
+            ("last", Destination::Last),
+            ("next", Destination::Next),
+            ("previous", Destination::Previous),
+        ] {
+            assert_eq!(
+                parse_action_str(&format!("window:space:{name}")).unwrap(),
+                Action::WindowSpace(destination)
+            );
+            assert_eq!(
+                parse_action_str(&format!("space:{name}")).unwrap(),
+                Action::Space(destination)
+            );
+            assert_eq!(
+                parse_action_str(&format!("window:space:{name}:follow")).unwrap(),
+                Action::WindowSpaceFollow(destination)
+            );
+            assert_eq!(
+                parse_action_str(&format!("window:display:{name}")).unwrap(),
+                Action::WindowDisplay(destination)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_window_actions() {
+        for input in [
+            "window:space",
+            "window:space:",
+            "window:space:prev",
+            "window:display:next:extra",
+            "window:focus:next",
+            "space:next:follow",
+            "window:display:next:follow",
+            "window:space:next:follow:extra",
+        ] {
+            assert!(parse_action_str(input).is_err(), "accepted {input}");
+        }
+    }
 }

@@ -9,7 +9,7 @@ mod layer_mode;
 mod resize;
 mod snap;
 
-pub use action::{Action, LayerTargetScope, MenubarAction};
+pub use action::{Action, Destination, LayerTargetScope, MenubarAction};
 pub use app_selector::AppSelector;
 pub use key::{Key, KeyBinding, Modifiers};
 pub use layer_mode::LayerMode;

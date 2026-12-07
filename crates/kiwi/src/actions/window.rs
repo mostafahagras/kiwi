@@ -9,6 +9,7 @@ const MAX_ENTRIES: usize = 256;
 #[derive(Default)]
 pub(crate) struct WindowHistory {
     frames: Mutex<HashMap<u32, CGRect>>,
+    snaps: Mutex<HashMap<u32, (Snap, CGRect)>>,
 }
 
 impl WindowHistory {
@@ -17,6 +18,35 @@ impl WindowHistory {
             .lock()
             .expect("window history lock poisoned")
             .clear();
+        self.snaps
+            .lock()
+            .expect("snap history lock poisoned")
+            .clear();
+    }
+
+    pub(crate) fn snap_for(&self, id: u32, frame: CGRect) -> Option<Snap> {
+        let mut snaps = self.snaps.lock().expect("snap history lock poisoned");
+        let (snap, remembered) = snaps.get(&id)?;
+        if crate::window_movement::frames_match(frame, *remembered) {
+            return Some(snap.clone());
+        }
+        snaps.remove(&id);
+        None
+    }
+
+    pub(crate) fn remember_snap(&self, id: u32, snap: Snap, frame: CGRect) {
+        let mut snaps = self.snaps.lock().expect("snap history lock poisoned");
+        if snaps.len() >= MAX_ENTRIES && !snaps.contains_key(&id) {
+            snaps.clear();
+        }
+        snaps.insert(id, (snap, frame));
+    }
+
+    fn forget_snap(&self, id: u32) {
+        self.snaps
+            .lock()
+            .expect("snap history lock poisoned")
+            .remove(&id);
     }
 
     fn restored_frame(&self, id: u32) -> Option<CGRect> {
@@ -54,6 +84,7 @@ pub(super) fn snap(windows: &WindowHistory, side: &Snap) {
     };
 
     if *side == Snap::Restore {
+        windows.forget_snap(focused.id);
         if let Some(previous) = windows.restored_frame(focused.id) {
             crate::window::set_focused_window_bounds(
                 previous.origin.x,
@@ -84,15 +115,21 @@ pub(super) fn snap(windows: &WindowHistory, side: &Snap) {
         target.size.width,
         target.size.height,
     ) {
+        if let Some(current) =
+            crate::window::get_focused_window().filter(|window| window.id == focused.id)
+        {
+            windows.remember_snap(focused.id, side.clone(), current.frame);
+        }
         info!("Snapped window to {side:?}");
     }
 }
 
-pub(super) fn resize(resize: &Resize) {
+pub(super) fn resize(windows: &WindowHistory, resize: &Resize) {
     let focused = match crate::window::get_focused_window() {
         Some(window) => window,
         None => return,
     };
+    windows.forget_snap(focused.id);
     let target = crate::window::layout::resize_target(resize, focused.frame);
 
     if crate::window::set_focused_window_bounds(
@@ -110,6 +147,19 @@ mod tests {
     use super::trim;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn remembered_snap_is_discarded_after_manual_frame_change() {
+        use super::WindowHistory;
+        use kiwi_core::Snap;
+        let history = WindowHistory::default();
+        let frame = CGRect::new(CGPoint::new(20.0, 20.0), CGSize::new(600.0, 400.0));
+        history.remember_snap(3, Snap::LeftHalf, frame);
+        assert_eq!(history.snap_for(3, frame), Some(Snap::LeftHalf));
+        let moved = CGRect::new(CGPoint::new(50.0, 20.0), frame.size);
+        assert_eq!(history.snap_for(3, moved), None);
+        assert_eq!(history.snap_for(3, frame), None);
+    }
 
     #[test]
     fn removes_stale_frames_and_enforces_capacity() {

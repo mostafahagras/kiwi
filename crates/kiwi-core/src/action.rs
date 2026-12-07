@@ -1,6 +1,15 @@
 use crate::{KeyBinding, Resize, Snap};
 use std::time::Duration;
 
+/// A relative destination in an ordered list of Spaces or displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    First,
+    Last,
+    Next,
+    Previous,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayerTargetScope {
     GlobalOnly,
@@ -26,6 +35,14 @@ pub enum Action {
     SendKey(KeyBinding),
     /// Snaps the window to a predefined position
     Snap(Snap),
+    /// Moves the focused window to another Space.
+    WindowSpace(Destination),
+    /// Moves the focused window and switches to the destination Space.
+    WindowSpaceFollow(Destination),
+    /// Switches the current display to another Space.
+    Space(Destination),
+    /// Moves the focused window to another display.
+    WindowDisplay(Destination),
     /// Changes the window size
     Resize(Resize),
     /// Live config reloading

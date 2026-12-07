@@ -307,6 +307,25 @@ pub fn set_cursor_follows_focus(enabled: bool) {
     }
 }
 
+pub(crate) fn follow_moved_window(window_id: CGWindowID) {
+    use objc2_core_graphics::CGWarpMouseCursorPosition;
+    if !CURSOR_FOLLOWS_FOCUS.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(window) = get_focused_window().filter(|window| window.id == window_id) else {
+        return;
+    };
+    let Some(event) = CGEvent::new(None) else {
+        return;
+    };
+    let cursor = CGEvent::location(Some(&event));
+    if let Some(destination) = super::display::cursor_destination(window.frame, cursor)
+        && CURSOR_FOLLOWS_FOCUS.load(Ordering::SeqCst)
+    {
+        CGWarpMouseCursorPosition(destination);
+    }
+}
+
 pub fn record_keyboard_input() {
     if CURSOR_FOLLOWS_FOCUS.load(Ordering::Relaxed)
         && let Ok(mut last) = LAST_KEYBOARD_INPUT.lock()

@@ -8,6 +8,9 @@ mod platform;
 mod runtime;
 mod shell_runtime;
 
+/// Window movement operations for integration with actions.
+pub mod window_movement;
+
 pub(crate) use config::{load_config_from_path, resolve_config_path};
 
 pub(crate) use platform::macos::{

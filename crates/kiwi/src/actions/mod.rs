@@ -35,7 +35,40 @@ fn execute_one(commands: &ActionCommands, windows: &WindowHistory, action: &Acti
             }
         }
         Action::Snap(side) => window::snap(windows, side),
-        Action::Resize(resize) => window::resize(resize),
+        Action::Resize(resize) => window::resize(windows, resize),
+        Action::WindowSpace(destination) => {
+            if let Err(error) = crate::window_movement::move_to_space(*destination) {
+                error!("Failed to move window to Space: {error}");
+            }
+        }
+        Action::Space(destination) => {
+            if let Err(error) = crate::window_movement::focus_space(*destination) {
+                error!("Failed to focus Space: {error}");
+            }
+        }
+        Action::WindowSpaceFollow(destination) => {
+            if let Err(error) = crate::window_movement::move_to_space_and_follow(*destination) {
+                error!("Failed to move window and focus Space: {error}");
+            }
+        }
+        Action::WindowDisplay(destination) => {
+            let focused = crate::window::get_focused_window();
+            let snap = focused
+                .as_ref()
+                .and_then(|window| windows.snap_for(window.id, window.frame));
+            match crate::window_movement::move_to_display_with_snap(*destination, snap.as_ref()) {
+                Ok(true) => {
+                    if let (Some(before), Some(snap), Some(after)) =
+                        (focused, snap, crate::window::get_focused_window())
+                        && before.id == after.id
+                    {
+                        windows.remember_snap(after.id, snap, after.frame);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => error!("Failed to move window to display: {error}"),
+            }
+        }
         Action::Reload => {
             if let Err(error) = commands.reload() {
                 error!("Failed to reload configuration: {error}");

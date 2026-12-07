@@ -35,6 +35,37 @@ fn visible_bounds_on_main_thread(window: CGRect, mtm: MainThreadMarker) -> Optio
     choose_visible_bounds(window, screens)
 }
 
+/// Returns display frames and usable areas in Accessibility coordinates.
+pub fn screens() -> Vec<(CGRect, CGRect)> {
+    fn read(mtm: MainThreadMarker) -> Vec<(CGRect, CGRect)> {
+        let screens = NSScreen::screens(mtm);
+        let Some(primary) = screens.iter().next() else {
+            return Vec::new();
+        };
+        let frame = primary.frame();
+        let top = frame.origin.y + frame.size.height;
+        screens
+            .iter()
+            .map(|screen| {
+                (
+                    appkit_to_accessibility(screen.frame(), top),
+                    appkit_to_accessibility(screen.visibleFrame(), top),
+                )
+            })
+            .collect()
+    }
+    if let Some(mtm) = MainThreadMarker::new() {
+        return read(mtm);
+    }
+    let mut result = Vec::new();
+    DispatchQueue::main().exec_sync(|| {
+        if let Some(mtm) = MainThreadMarker::new() {
+            result = read(mtm);
+        }
+    });
+    result
+}
+
 /// Returns a destination within the visible portion of a window on another display.
 pub fn cursor_destination(window: CGRect, cursor: CGPoint) -> Option<CGPoint> {
     let mut result = None;

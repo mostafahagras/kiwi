@@ -13,7 +13,7 @@ It intercepts key events globally and can:
 
 ## Cursor follows focus
 
-Set `cursor_follows_focus = true` at the top level of your configuration to move the cursor into a newly focused window when it is on another display. It is disabled by default. Keyboard-driven app and window switches are supported; mouse activity cancels a pending move. Changes take effect on reload.
+Set `cursor_follows_focus = true` at the top level of your configuration to move the cursor into a newly focused window when it is on another display, and into the focused window after moving it to another display. It is disabled by default. Keyboard-driven app and window switches are supported; mouse activity cancels a pending move. Changes take effect on reload.
 
 ## Workspace Layout
 
@@ -218,6 +218,9 @@ Action value can be:
 - `type:<text>`
 - `snap:<position>`
 - `resize:<mode>`
+- `window:<space|display>:<first|last|next|previous>`
+- `window:space:<first|last|next|previous>:follow`
+- `space:<first|last|next|previous>`
 - `sleep:<milliseconds>`
 - `pass:<binding>`
 - `swallow:<binding>`
@@ -265,6 +268,32 @@ Layer target lookup rules:
 - `item` can be a single menu title like `"Play/Pause"` or an ordered array of menu titles like `["File", "New Tab"]`.
 - You can shorten the path to a unique leaf name when it is unambiguous in the target app, like `["Copy"]`.
 - Matching is case-insensitive and works against the app’s menu breadcrumb suffixes.
+
+### Moving Windows
+
+Use `window:space:first`, `window:space:last`, `window:space:next`, or
+`window:space:previous` to move the focused window between ordinary Spaces on
+its current display. Kiwi leaves you on the current Space. Add `:follow` to
+switch to the destination after the move, for example `window:space:next:follow`.
+Use `space:first`, `space:last`, `space:next`, or `space:previous` to switch
+Spaces without moving a window. These use private macOS APIs, require no SIP
+changes, and may be unavailable on some macOS versions. Space switching uses
+a synthetic gesture on macOS 27 or later and operates on the active display.
+
+Use `window:display:first`, `window:display:last`, `window:display:next`, or
+`window:display:previous` to move it to the visible Space on another display.
+Displays are ordered left to right, then top to bottom. Kiwi retains the
+window's snap where recognized, otherwise retaining its position and size where
+possible and fitting it to the visible display area. Next and previous wrap
+around at the ends. Accessibility permission
+is required; full-screen and app-controlled windows may not move.
+
+```toml
+"hyper+left" = "window:space:previous"
+"hyper+right" = "window:space:next"
+"hyper+shift+left" = "window:display:previous"
+"hyper+shift+right" = "window:display:next"
+```
 
 ### Snap Modes
 
