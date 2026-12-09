@@ -222,7 +222,6 @@ mod space {
     type WindowOwner = unsafe extern "C" fn(i32, u32, *mut i32) -> i32;
     type ConnectionPsn = unsafe extern "C" fn(i32, *mut ProcessSerialNumber) -> i32;
     type SetSpaceFrontPsn = unsafe extern "C" fn(i32, u64, ProcessSerialNumber) -> i32;
-    type UpdateFn = unsafe extern "C" fn(i32) -> i32;
     type ActiveSpace = unsafe extern "C" fn(i32) -> u64;
     type CurrentSpace = unsafe extern "C" fn(i32, *mut AnyObject) -> u64;
     type CopyDisplays = unsafe extern "C" fn(i32) -> *mut AnyObject;
@@ -238,8 +237,6 @@ mod space {
         current: Option<CurrentSpace>,
         displays: CopyDisplays,
         spaces: CopySpaces,
-        disable_update: Option<UpdateFn>,
-        reenable_update: Option<UpdateFn>,
     }
     impl Drop for SkyLight {
         fn drop(&mut self) {
@@ -270,8 +267,6 @@ mod space {
                     libc::dlclose(handle);
                     return Err("SkyLight Space APIs unavailable");
                 }
-                let disable_update = libc::dlsym(handle, c"SLSDisableUpdate".as_ptr());
-                let reenable_update = libc::dlsym(handle, c"SLSReenableUpdate".as_ptr());
                 let main: MainConnection = std::mem::transmute(main);
                 Ok(Self {
                     handle,
@@ -282,10 +277,6 @@ mod space {
                         .then(|| std::mem::transmute::<*mut c_void, CurrentSpace>(current)),
                     displays: std::mem::transmute::<*mut c_void, CopyDisplays>(displays),
                     spaces: std::mem::transmute::<*mut c_void, CopySpaces>(spaces),
-                    disable_update: (!disable_update.is_null())
-                        .then(|| std::mem::transmute::<*mut c_void, UpdateFn>(disable_update)),
-                    reenable_update: (!reenable_update.is_null())
-                        .then(|| std::mem::transmute::<*mut c_void, UpdateFn>(reenable_update)),
                 })
             }
         }
@@ -335,62 +326,6 @@ mod space {
                 CFRelease(array.cast());
                 Ok(result)
             }
-        }
-    }
-    // Holds a balanced WindowServer update suppression scope. The scope is
-    // deliberately bounded: a stalled asynchronous move must not freeze updates.
-    struct UpdateGuard<'a> {
-        api: &'a SkyLight,
-        started: Instant,
-        active: bool,
-    }
-
-    impl<'a> UpdateGuard<'a> {
-        fn begin(api: &'a SkyLight) -> Self {
-            let active = match (api.disable_update, api.reenable_update) {
-                (Some(disable), Some(_)) => {
-                    // SAFETY: Function and connection were resolved from this live SkyLight instance.
-                    let status = unsafe { disable(api.connection) };
-                    if status != 0 {
-                        tracing::warn!(status, "could not suppress window updates");
-                    }
-                    status == 0
-                }
-                _ => {
-                    tracing::debug!("window update suppression unavailable");
-                    false
-                }
-            };
-            Self {
-                api,
-                started: Instant::now(),
-                active,
-            }
-        }
-
-        fn release_if_expired(&mut self) {
-            if self.started.elapsed() >= Duration::from_millis(700) {
-                self.release();
-            }
-        }
-
-        fn release(&mut self) {
-            if self.active {
-                self.active = false;
-                if let Some(reenable) = self.api.reenable_update {
-                    // SAFETY: A successful disable on this connection is paired exactly once.
-                    let status = unsafe { reenable(self.api.connection) };
-                    if status != 0 {
-                        tracing::warn!(status, "could not reenable window updates");
-                    }
-                }
-            }
-        }
-    }
-
-    impl Drop for UpdateGuard<'_> {
-        fn drop(&mut self) {
-            self.release();
         }
     }
 
@@ -508,7 +443,6 @@ mod space {
                     c"SLSBridgedRemoveWindowsFromSpacesOperation",
                     sel!(initWithWindows:spaces:),
                 )?;
-                let mut guard = UpdateGuard::begin(&api);
                 let result = dual_membership_follow(
                     &api,
                     windows,
@@ -516,7 +450,6 @@ mod space {
                     &all_ids,
                     (origin, target),
                     (set_front, serial),
-                    &mut guard,
                 );
                 return result.map(|()| true);
             }
@@ -533,10 +466,10 @@ mod space {
                 }
                 let _: () = msg_send![operation, performWithWMBridgeDelegate];
                 let _: () = msg_send![operation, release];
-                wait_for_membership(&api, windows, |ids| ids.contains(&target), None)?;
+                wait_for_membership(&api, windows, |ids| ids.contains(&target))?;
             }
             if follow {
-                navigate(&api, identifier, &all_ids, origin, target, None)?;
+                navigate(&api, identifier, &all_ids, origin, target)?;
             }
             Ok(true)
         }
@@ -551,7 +484,6 @@ mod space {
         ids: &[u64],
         spaces: (u64, u64),
         front: (SetSpaceFrontPsn, ProcessSerialNumber),
-        guard: &mut UpdateGuard<'_>,
     ) -> Result<(), &'static str> {
         let (origin, target) = spaces;
         // SAFETY: Private selectors and argument types are checked at runtime.
@@ -570,12 +502,9 @@ mod space {
             let _: () = msg_send![operation, release];
 
             let result = (|| {
-                wait_for_membership(
-                    api,
-                    windows,
-                    |ids| ids.contains(&origin) && ids.contains(&target),
-                    Some(guard),
-                )?;
+                wait_for_membership(api, windows, |ids| {
+                    ids.contains(&origin) && ids.contains(&target)
+                })?;
                 // Do not switch after another window takes focus while the
                 // temporary membership is being established.
                 let number: *mut AnyObject = msg_send![windows, objectAtIndex: 0usize];
@@ -593,7 +522,7 @@ mod space {
                 if status != 0 {
                     return Err("could not set destination frontmost application");
                 }
-                navigate(api, identifier, ids, origin, target, Some(guard))
+                navigate(api, identifier, ids, origin, target)
             })();
 
             // Navigation can time out after macOS has switched. Determine which
@@ -617,12 +546,9 @@ mod space {
                 // Even if the add timed out, queue cleanup after it so a late
                 // asynchronous add does not leave an unintentional sticky window.
                 remove_membership(windows, remove)?;
-                if wait_for_membership(
-                    api,
-                    windows,
-                    |ids| ids.contains(&keep) && !ids.contains(&remove),
-                    Some(guard),
-                )
+                if wait_for_membership(api, windows, |ids| {
+                    ids.contains(&keep) && !ids.contains(&remove)
+                })
                 .is_err()
                 {
                     return Err("temporary Space membership cleanup could not be verified");
@@ -667,13 +593,9 @@ mod space {
         api: &SkyLight,
         windows: *mut AnyObject,
         matches: impl Fn(&[u64]) -> bool,
-        mut guard: Option<&mut UpdateGuard<'_>>,
     ) -> Result<(), &'static str> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if let Some(guard) = &mut guard {
-                guard.release_if_expired();
-            }
             if matches(&api.membership(windows)?) {
                 return Ok(());
             }
@@ -710,7 +632,6 @@ mod space {
         ids: &[u64],
         origin: u64,
         target: u64,
-        mut update_guard: Option<&mut UpdateGuard<'_>>,
     ) -> Result<(), &'static str> {
         let current = api
             .current
@@ -729,9 +650,6 @@ mod space {
             super::gesture::swipe(right)?;
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                if let Some(guard) = &mut update_guard {
-                    guard.release_if_expired();
-                }
                 // SAFETY: The display identifier remains retained by the surrounding autorelease pool.
                 let actual = unsafe { current(api.connection, identifier) };
                 if actual == expected {
@@ -757,43 +675,6 @@ mod space {
     }
     #[cfg(test)]
     mod tests {
-        use super::{SkyLight, UpdateGuard};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static DISABLES: AtomicUsize = AtomicUsize::new(0);
-        static ENABLES: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "C" fn disable(_: i32) -> i32 {
-            DISABLES.fetch_add(1, Ordering::SeqCst);
-            0
-        }
-        unsafe extern "C" fn enable(_: i32) -> i32 {
-            ENABLES.fetch_add(1, Ordering::SeqCst);
-            0
-        }
-
-        #[test]
-        fn update_guard_releases_on_error_and_does_not_release_twice() {
-            let mut api = SkyLight::load().expect("SkyLight available on macOS");
-            api.disable_update = Some(disable);
-            api.reenable_update = Some(enable);
-            DISABLES.store(0, Ordering::SeqCst);
-            ENABLES.store(0, Ordering::SeqCst);
-            fn fail_with_guard(api: &SkyLight) -> Result<(), ()> {
-                let _guard = UpdateGuard::begin(api);
-                Err(())
-            }
-            let result = fail_with_guard(&api);
-            assert_eq!(result, Err(()));
-            assert_eq!(DISABLES.load(Ordering::SeqCst), 1);
-            assert_eq!(ENABLES.load(Ordering::SeqCst), 1);
-            {
-                let mut guard = UpdateGuard::begin(&api);
-                guard.release();
-            }
-            assert_eq!(DISABLES.load(Ordering::SeqCst), 2);
-            assert_eq!(ENABLES.load(Ordering::SeqCst), 2);
-        }
-
         #[test]
         fn cleanup_keeps_the_visible_or_original_space() {
             assert_eq!(super::cleanup_spaces(true, 1, 1, 2), (2, 1));
