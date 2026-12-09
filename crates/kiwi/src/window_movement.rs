@@ -645,33 +645,24 @@ mod space {
             .position(|&id| id == target)
             .ok_or("destination Space missing")?;
         let right = to > from;
-        for step in 1..=from.abs_diff(to) {
-            let expected = ids[if right { from + step } else { from - step }];
+        for _ in 0..from.abs_diff(to) {
             super::gesture::swipe(right)?;
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                // SAFETY: The display identifier remains retained by the surrounding autorelease pool.
-                let actual = unsafe { current(api.connection, identifier) };
-                if actual == expected {
-                    break;
-                }
-                if actual
-                    != ids[if right {
-                        from + step - 1
-                    } else {
-                        from - step + 1
-                    }]
-                {
-                    return Err("Space navigation landed on an unexpected Space");
-                }
-                if Instant::now() >= deadline {
-                    return Err("Space navigation could not be verified");
-                }
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            std::thread::sleep(Duration::from_millis(100));
         }
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            // SAFETY: The display identifier remains retained by the surrounding autorelease pool.
+            let actual = unsafe { current(api.connection, identifier) };
+            if actual == target {
+                return Ok(());
+            }
+            if !ids[from.min(to)..=from.max(to)].contains(&actual) {
+                return Err("Space navigation landed on an unexpected Space");
+            }
+            if Instant::now() >= deadline {
+                return Err("Space navigation could not be verified");
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
     #[cfg(test)]
     mod tests {

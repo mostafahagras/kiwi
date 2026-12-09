@@ -24,6 +24,8 @@ const HORIZONTAL: i64 = 1;
 const BEGAN: i64 = 1;
 const CHANGED: i64 = 2;
 const ENDED: i64 = 4;
+// Smallest nonzero 16.16 progress, minimizing visible swipe travel.
+const SWIPE_PROGRESS_MAGNITUDE: f64 = 0.000_016;
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(value: CfRef);
@@ -64,7 +66,15 @@ unsafe fn make_event(phase: i64, right: bool) -> Event {
         CGEventSetIntegerValueField(event, EVENT_TYPE, DOCK_CONTROL_EVENT);
         CGEventSetIntegerValueField(event, HID_TYPE, DOCK_SWIPE_TYPE);
         CGEventSetIntegerValueField(event, PHASE, phase);
-        CGEventSetDoubleValueField(event, SWIPE_PROGRESS, if right { -1.0 } else { 1.0 });
+        CGEventSetDoubleValueField(
+            event,
+            SWIPE_PROGRESS,
+            if right {
+                -SWIPE_PROGRESS_MAGNITUDE
+            } else {
+                SWIPE_PROGRESS_MAGNITUDE
+            },
+        );
         CGEventSetIntegerValueField(event, SWIPE_MOTION, HORIZONTAL);
         CGEventSetIntegerValueField(event, PHASE_ALIAS, phase);
         CGEventSetDoubleValueField(event, ZOOM_DELTA_Y, 3.0);
@@ -79,7 +89,11 @@ unsafe fn make_event(phase: i64, right: bool) -> Event {
 }
 
 fn payload(phase: i64, right: bool, timestamp: u64) -> Vec<u8> {
-    let progress = if right { -1.0 } else { 1.0 };
+    let progress = if right {
+        -SWIPE_PROGRESS_MAGNITUDE
+    } else {
+        SWIPE_PROGRESS_MAGNITUDE
+    };
     let velocity = if right { -9999.0 } else { 9999.0 };
     let include_velocity = phase == ENDED;
     let mut bytes = Vec::with_capacity(if include_velocity { 96 } else { 68 });
@@ -234,5 +248,10 @@ mod tests {
         assert_eq!(ended.len(), 96);
         assert_eq!(&began[24..28], &1u32.to_le_bytes());
         assert_eq!(&ended[24..28], &2u32.to_le_bytes());
+        assert_eq!(&began[64..68], &(-1i32).to_le_bytes());
+        assert_eq!(
+            &super::payload(super::BEGAN, false, 10)[64..68],
+            &1i32.to_le_bytes()
+        );
     }
 }
