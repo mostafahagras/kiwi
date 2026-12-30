@@ -325,6 +325,9 @@ fn parse_single_action_string(
                     _ => None,
                 };
                 let parsed = match (prefix, fields.as_slice()) {
+                    ("space", ["create"]) => Some(Action::SpaceCreate),
+                    ("space", ["delete"]) => Some(Action::SpaceDelete),
+                    ("space", ["move", dest]) => target(dest).map(Action::SpaceMove),
                     ("space", [dest]) => target(dest).map(Action::Space),
                     ("window", ["space", dest]) => target(dest).map(Action::WindowSpace),
                     ("window", ["space", dest, "follow"]) => {
@@ -336,7 +339,7 @@ fn parse_single_action_string(
                 if parsed.is_none() {
                     errors.push(ConfigError::InvalidBinding {
                         src: ctx.src.clone(), raw: raw_value.to_string(), span,
-                        message: "expected space:<target>, window:space:<target>[:follow], or window:display:<target>; target is first, last, next, or previous".into(),
+                        message: "expected space:create, space:delete, space:move:<target>, space:<target>, window:space:<target>[:follow], or window:display:<target>; target is first, last, next, or previous".into(),
                     });
                 }
                 parsed
@@ -580,5 +583,30 @@ mod window_action_tests {
         ] {
             assert!(parse_action_str(input).is_err(), "accepted {input}");
         }
+    }
+
+    #[test]
+    fn parses_space_management_actions() {
+        assert_eq!(
+            parse_action_str("space:create").unwrap(),
+            Action::SpaceCreate
+        );
+        assert_eq!(
+            parse_action_str("space:delete").unwrap(),
+            Action::SpaceDelete
+        );
+        for (name, destination) in [
+            ("first", Destination::First),
+            ("last", Destination::Last),
+            ("next", Destination::Next),
+            ("previous", Destination::Previous),
+        ] {
+            assert_eq!(
+                parse_action_str(&format!("space:move:{name}")).unwrap(),
+                Action::SpaceMove(destination)
+            );
+        }
+        assert!(parse_action_str("space:move").is_err());
+        assert!(parse_action_str("space:create:next").is_err());
     }
 }

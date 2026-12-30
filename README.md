@@ -221,6 +221,9 @@ Action value can be:
 - `window:<space|display>:<first|last|next|previous>`
 - `window:space:<first|last|next|previous>:follow`
 - `space:<first|last|next|previous>`
+- `space:create`
+- `space:delete`
+- `space:move:<first|last|next|previous>`
 - `sleep:<milliseconds>`
 - `pass:<binding>`
 - `swallow:<binding>`
@@ -276,7 +279,10 @@ Use `window:space:first`, `window:space:last`, `window:space:next`, or
 its current display. Kiwi leaves you on the current Space. Add `:follow` to
 switch to the destination after the move, for example `window:space:next:follow`.
 Use `space:first`, `space:last`, `space:next`, or `space:previous` to switch
-Spaces without moving a window. These use private macOS APIs, require no SIP
+Spaces, including fullscreen Spaces, without moving a window. `space:create`
+creates an ordinary Space, `space:delete` deletes the current ordinary Space,
+and `space:move:<first|last|next|previous>` reorders it on its display. Kiwi
+does not delete a display's last ordinary Space. These use private macOS APIs, require no SIP
 changes, and may be unavailable on some macOS versions. Space switching uses
 a synthetic gesture on macOS 27 or later and operates on the active display.
 

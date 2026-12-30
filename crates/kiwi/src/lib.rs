@@ -8,6 +8,7 @@ mod platform;
 mod runtime;
 mod shell_runtime;
 
+mod space_management;
 /// Window movement operations for integration with actions.
 pub mod window_movement;
 

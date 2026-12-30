@@ -41,6 +41,12 @@ pub enum Action {
     WindowSpaceFollow(Destination),
     /// Switches the current display to another Space.
     Space(Destination),
+    /// Creates an ordinary Space.
+    SpaceCreate,
+    /// Deletes the active ordinary Space.
+    SpaceDelete,
+    /// Reorders the active Space on its display.
+    SpaceMove(Destination),
     /// Moves the focused window to another display.
     WindowDisplay(Destination),
     /// Changes the window size

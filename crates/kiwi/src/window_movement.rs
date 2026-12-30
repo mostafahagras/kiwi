@@ -380,6 +380,7 @@ mod space {
                 let origin: u64 = msg_send![active_id, unsignedLongLongValue];
                 let n: usize = msg_send![spaces, count];
                 let mut ids = Vec::new();
+                let mut focus_ids = Vec::new();
                 let mut all_ids = Vec::new();
                 let mut contains = false;
                 for i in 0..n {
@@ -395,20 +396,29 @@ mod space {
                         contains = true;
                     }
                     all_ids.push(id);
+                    if kind == 0 || kind == 4 {
+                        focus_ids.push(id);
+                    }
                     if kind == 0 {
                         ids.push(id);
                     }
                 }
                 if contains {
-                    found = Some((ids, all_ids, identifier, origin));
+                    found = Some((ids, focus_ids, all_ids, identifier, origin));
                     break;
                 }
             }
-            let (ids, all_ids, identifier, origin) = found.ok_or("Space has no managed display")?;
+            let (ordinary_ids, focus_ids, all_ids, identifier, origin) =
+                found.ok_or("Space has no managed display")?;
+            let ids = if window.is_some() {
+                ordinary_ids
+            } else {
+                focus_ids
+            };
             let index = ids
                 .iter()
                 .position(|&id| id == current)
-                .ok_or("current Space is not an ordinary Space")?;
+                .ok_or("current Space is not an eligible Space")?;
             let Some(index) = select(index, ids.len(), destination) else {
                 return Ok(false);
             };

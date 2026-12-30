@@ -46,6 +46,21 @@ fn execute_one(commands: &ActionCommands, windows: &WindowHistory, action: &Acti
                 error!("Failed to focus Space: {error}");
             }
         }
+        Action::SpaceCreate => {
+            if let Err(error) = crate::space_management::create() {
+                error!("Failed to create Space: {error}");
+            }
+        }
+        Action::SpaceDelete => {
+            if let Err(error) = crate::space_management::delete() {
+                error!("Failed to delete Space: {error}");
+            }
+        }
+        Action::SpaceMove(destination) => {
+            if let Err(error) = crate::space_management::reorder(*destination) {
+                error!("Failed to reorder Space: {error}");
+            }
+        }
         Action::WindowSpaceFollow(destination) => {
             if let Err(error) = crate::window_movement::move_to_space_and_follow(*destination) {
                 error!("Failed to move window and focus Space: {error}");
