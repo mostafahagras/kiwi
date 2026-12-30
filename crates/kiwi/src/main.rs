@@ -4,7 +4,7 @@ use kiwi::cli;
 fn main() {
     let args = cli::Cli::parse();
     let result = match args.command {
-        Some(command) => cli::run(command),
+        Some(command) => cli::run(command, args.log),
         None => kiwi::daemon::run_daemon(args.config, args.log),
     };
 

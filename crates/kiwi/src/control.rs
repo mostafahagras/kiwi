@@ -119,6 +119,10 @@ fn handle_request(request: ControlRequest, state: &ControlState) -> ControlRespo
     };
     match command {
         Command::Ping => ControlResponse::ok(json!({"pong": true})),
+        Command::Selection(mode) => match crate::platform::macos::selection::capture(mode) {
+            Ok(result) => ControlResponse::ok(json!(result)),
+            Err(message) => ControlResponse::err("selection", message),
+        },
         Command::Status => {
             let (layers, intercept) = state.runtime.state_snapshot();
             let intercept = intercept_state_label(intercept);

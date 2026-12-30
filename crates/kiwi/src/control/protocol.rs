@@ -6,16 +6,27 @@ use serde_json::Value;
 pub enum ControlRequest {
     Ping,
     Status,
+    Selection {
+        mode: crate::platform::macos::selection::Mode,
+    },
     Reload,
     Quit,
     ConfigPath,
     Version,
     LayerList,
     LayerActive,
-    LayerActivate { layer: String },
-    Send { bindings: Vec<String> },
-    Press { bindings: Vec<String> },
-    Exec { action: String },
+    LayerActivate {
+        layer: String,
+    },
+    Send {
+        bindings: Vec<String>,
+    },
+    Press {
+        bindings: Vec<String>,
+    },
+    Exec {
+        action: String,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]

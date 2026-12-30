@@ -6,5 +6,6 @@ pub(crate) mod keyboard_layout;
 pub(crate) mod layer_timer;
 pub(crate) mod menubar;
 pub(crate) mod menubar_items;
+pub(crate) mod selection;
 pub(crate) mod translate;
 pub(crate) mod window;

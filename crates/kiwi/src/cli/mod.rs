@@ -2,6 +2,7 @@ pub mod commands;
 pub mod error;
 pub(crate) mod service;
 
+use crate::platform::macos::selection;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use std::path::PathBuf;
@@ -23,6 +24,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Write selected text without an extra newline
+    Selection {
+        #[arg(long, value_enum, default_value_t = selection::Mode::Auto)]
+        mode: selection::Mode,
+        /// Capture through the running daemon
+        #[arg(long)]
+        daemon: bool,
+    },
     /// Install Kiwi app bundle and launch agent
     #[command(alias = "i")]
     Install,
@@ -194,8 +203,41 @@ pub struct CompletionArgs {
     pub shell: Shell,
 }
 
-pub fn run(command: Commands) -> CliResult<()> {
+fn read_selection(mode: selection::Mode, daemon: bool, debug: bool) -> CliResult<()> {
+    use crate::control::{ControlRequest, send_control_request};
+    use error::CliError;
+    use std::io::Write;
+
+    let result = if daemon {
+        let response = send_control_request(None, &ControlRequest::Selection { mode })?;
+        let data = response
+            .data
+            .ok_or_else(|| CliError::new(response.message.unwrap_or_default()))?;
+        serde_json::from_value(data).map_err(|_| CliError::new("invalid selection response"))?
+    } else {
+        selection::capture(mode).map_err(CliError::new)?
+    };
+    match result {
+        selection::Outcome::Selected { text, method } => {
+            if debug {
+                eprintln!("selection via {method:?}");
+            }
+            std::io::stdout()
+                .lock()
+                .write_all(text.as_bytes())
+                .map_err(|e| CliError::new(e.to_string()))
+        }
+        selection::Outcome::Empty => Err(CliError::with_code(2, "no selection")),
+        selection::Outcome::Unsupported => Err(CliError::with_code(3, "selection unavailable")),
+        selection::Outcome::Protected => Err(CliError::with_code(4, "protected input")),
+    }
+}
+
+pub fn run(command: Commands, log: LogArgs) -> CliResult<()> {
     match command {
+        Commands::Selection { mode, daemon } => {
+            read_selection(mode, daemon, log.debug || log.trace)
+        }
         Commands::Install => install::run(),
         Commands::Update(args) => update::run(args),
         Commands::Daemon(args) => daemon::run(args),
@@ -212,6 +254,28 @@ mod tests {
     use super::{Cli, Commands, CtlCommand, DaemonCommand, LayerCommand};
     use clap::Parser;
     use std::path::PathBuf;
+
+    #[test]
+    fn parse_selection() {
+        let cli = Cli::try_parse_from([
+            "kiwi",
+            "selection",
+            "--daemon",
+            "--debug",
+            "--mode",
+            "accessibility",
+        ])
+        .unwrap();
+        assert!(cli.log.debug);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Selection {
+                mode: super::selection::Mode::Accessibility,
+                daemon: true
+            })
+        ));
+        assert!(Cli::try_parse_from(["kiwi", "selection", "--mode", "invalid"]).is_err());
+    }
 
     #[test]
     fn parse_ctl_send_single_binding() {

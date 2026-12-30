@@ -1,3 +1,4 @@
+use crate::platform::macos::selection::{self, Mode, Outcome};
 use std::env;
 use std::ffi::CStr;
 use std::path::PathBuf;
@@ -63,6 +64,15 @@ impl Shell {
             return;
         }
 
+        if references_selection(cmd) {
+            match selection::capture(Mode::Auto) {
+                Ok(Outcome::Selected { text, .. }) => self.run_in_shell(cmd, Some(&text)),
+                Ok(_) => debug!("Skipping shell command without a selection"),
+                Err(reason) => warn!("Selection capture failed: {reason}"),
+            }
+            return;
+        }
+
         match plan_command(cmd) {
             CommandPlan::Direct { program, args } => {
                 let path_value = self.cached_path();
@@ -77,14 +87,14 @@ impl Shell {
                             "Direct command not found in PATH cache, falling back to shell: {}",
                             program
                         );
-                        self.run_in_shell(cmd);
+                        self.run_in_shell(cmd, None);
                     }
                     Err(e) => {
                         warn!("Direct command execution failed for '{}': {}", cmd, e);
                     }
                 }
             }
-            CommandPlan::ShellFallback => self.run_in_shell(cmd),
+            CommandPlan::ShellFallback => self.run_in_shell(cmd, None),
         }
     }
 
@@ -102,18 +112,48 @@ impl Shell {
         }
     }
 
-    fn run_in_shell(&self, cmd: &str) {
+    fn run_in_shell(&self, cmd: &str, selection: Option<&str>) {
         let shell = self.shell_path();
         let path_value = self.cached_path();
-        let status = Command::new(&shell)
-            .arg("-lc")
-            .arg(cmd)
-            .env("PATH", path_value)
-            .status();
+        let mut command = Command::new(&shell);
+        command.arg("-lc").arg(cmd).env("PATH", path_value);
+        if let Some(text) = selection {
+            // Only the configured command is parsed as shell code.
+            command.env("SELECTION", text);
+        }
+        let status = command.status();
         if let Err(e) = status {
             warn!("Shell command execution failed for '{}': {}", cmd, e);
         }
     }
+}
+
+// Match simple variable references, skipping escaped dollars and single-quoted literals.
+fn references_selection(cmd: &str) -> bool {
+    let mut quote = None;
+    let mut chars = cmd.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            _ if quote == Some(ch) => quote = None,
+            _ if quote == Some('\'') => continue,
+            '\\' => {
+                chars.next();
+            }
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            '$' => {
+                let rest = chars.as_str();
+                if rest.starts_with("{SELECTION}")
+                    || rest.strip_prefix("SELECTION").is_some_and(|tail| {
+                        !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn plan_command(cmd: &str) -> CommandPlan {
@@ -299,6 +339,27 @@ mod tests {
     #[test]
     fn normalize_path_output_rejects_empty() {
         assert!(normalize_path_output(b"\n").is_none());
+    }
+
+    #[test]
+    fn recognizes_selection_references() {
+        for cmd in [
+            r#"say "$SELECTION""#,
+            "say $SELECTION",
+            "say ${SELECTION}x",
+            r#"printf %s "$SELECTION" | jq -sRr @uri"#,
+        ] {
+            assert!(super::references_selection(cmd), "{cmd}");
+        }
+        for cmd in [
+            "say $SELECTION_ID",
+            "say $SELECTION2",
+            "say '$SELECTION'",
+            r"say \$SELECTION",
+            "say $selection",
+        ] {
+            assert!(!super::references_selection(cmd), "{cmd}");
+        }
     }
 
     #[test]

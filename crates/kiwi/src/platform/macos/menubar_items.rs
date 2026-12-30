@@ -1,3 +1,4 @@
+use super::a11y::{ax_get_string, copy_attribute_value};
 mod search;
 
 use kiwi_core::MenubarAction;
@@ -7,7 +8,6 @@ use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
 use search::{MenuPathCandidate, display_path, match_menu_candidates, normalize_component};
 use std::collections::VecDeque;
-use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -102,24 +102,6 @@ static MENU_PATH_CACHE: OnceLock<Mutex<MenuPathCache>> = OnceLock::new();
 
 fn menu_path_cache() -> &'static Mutex<MenuPathCache> {
     MENU_PATH_CACHE.get_or_init(|| Mutex::new(MenuPathCache::default()))
-}
-
-fn copy_attribute_value(element: &AXUIElement, attribute: &CFString) -> Option<CFRetained<CFType>> {
-    let mut value: *const CFType = std::ptr::null();
-    let result = unsafe { element.copy_attribute_value(attribute, NonNull::from(&mut value)) };
-    if result != K_AX_ERROR_SUCCESS {
-        return None;
-    }
-
-    // AXUIElementCopyAttributeValue follows the Create rule for its out value.
-    NonNull::new(value.cast_mut()).map(|value| unsafe { CFRetained::from_raw(value) })
-}
-
-fn ax_get_string(element: &AXUIElement, attribute: &CFString) -> Option<String> {
-    copy_attribute_value(element, attribute)?
-        .downcast::<CFString>()
-        .ok()
-        .map(|value| value.to_string())
 }
 
 fn ax_role(element: &AxElement) -> Option<String> {
@@ -276,6 +258,14 @@ fn find_menu_component(element: &AxElement, target_name: &str) -> Option<AxEleme
     }
 
     None
+}
+
+/// Resolve the target before snapshotting the clipboard. Localized menus fall back to Cmd+C.
+pub(super) fn copy_item(app: &NSRunningApplication) -> Option<(CFRetained<AXUIElement>, bool)> {
+    let edit = find_menu_component(&menu_bar(app)?, "Edit")?;
+    let item = find_menu_component(&edit, "Copy")?;
+    let enabled = ax_is_enabled(&item);
+    Some((item.0, enabled))
 }
 
 fn press(element: &AxElement) -> Result<(), String> {

@@ -21,6 +21,8 @@ unsafe extern "C" {
 // retain the CoreFoundation types used by the documented C interface.
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
+    pub(crate) fn IsSecureEventInputEnabled() -> u8;
+
     pub(crate) fn TISCopyCurrentKeyboardLayoutInputSource() -> Option<NonNull<CFType>>;
 
     pub(crate) fn TISCreateInputSourceList(

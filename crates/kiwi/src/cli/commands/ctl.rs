@@ -72,6 +72,7 @@ fn print_human(request: &ControlRequest, response: &ControlResponse) -> CliResul
     };
 
     match request {
+        ControlRequest::Selection { .. } => unreachable!("handled by kiwi selection"),
         ControlRequest::Ping => println!("ok"),
         ControlRequest::Status => {
             if let Some(pid) = data.get("pid") {

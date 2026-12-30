@@ -7,6 +7,7 @@ cwd = "$KIWI"
 hyper = ["command", "option", "shift", "control"]
 
 [binds]
+"hyper+g" = 'open "https://www.google.com/search?q=$(printf %s "$SELECTION" | jq -sRr @uri)"'
 "hyper+esc" = "sleep 0.25; pmset displaysleepnow"
 "hyper+§" = "sleep 0.25; pmset sleepnow"
 "hyper+m" = "menubar:toggle"

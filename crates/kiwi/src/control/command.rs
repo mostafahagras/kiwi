@@ -6,6 +6,7 @@ use kiwi_core::{Action, KeyBinding};
 pub(super) enum Command {
     Ping,
     Status,
+    Selection(crate::platform::macos::selection::Mode),
     Reload,
     Quit,
     ConfigPath,
@@ -39,6 +40,7 @@ impl TryFrom<ControlRequest> for Command {
         }
         Ok(match request {
             ControlRequest::Ping => Self::Ping,
+            ControlRequest::Selection { mode } => Self::Selection(mode),
             ControlRequest::Status => Self::Status,
             ControlRequest::Reload => Self::Reload,
             ControlRequest::Quit => Self::Quit,

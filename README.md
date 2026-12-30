@@ -11,6 +11,46 @@ It intercepts key events globally and can:
 - switch into scoped key layers
 - temporarily pass/swallow input until an exit binding
 
+## Use selected text in a shell binding
+
+```toml
+[binds]
+"hyper+g" = 'open "https://www.google.com/search?q=$(printf %s "$SELECTION" | jq -sRr @uri)"'
+```
+
+This example uses `jq` to URL-encode the selection before opening Google.
+Kiwi captures once when the shell action runs and provides `$SELECTION` or
+`${SELECTION}` through the child environment. Quote it as `"$SELECTION"` to
+preserve whitespace and punctuation. If capture fails, is empty, or is protected,
+Kiwi skips that command. Large selections are subject to OS environment size limits.
+
+## Read selected text
+
+Run `sleep 3; kiwi selection --debug` and switch to an app with text selected.
+Kiwi writes the selected UTF-8 text to stdout without adding a newline. Debug
+output names the successful method on stderr. Use `--daemon` to capture through
+a running daemon built with selection support.
+
+| Mode | Behavior |
+| --- | --- |
+| `--mode auto` (default) | Read the focused Accessibility element, then try Copy if needed. |
+| `--mode accessibility` | Use only Accessibility, leaving the clipboard alone. |
+| `--mode copy` | Request Copy after checking for secure input and known empty selections. |
+
+VS Code can expose a
+collapsed range even when text is selected, so auto mode checks Copy metadata
+to reject whole-line copies. Other editors may copy a line without a selection.
+An app can also expose only part of a selection.
+
+Copy uses Edit → Copy or a synthetic Cmd+C. Kiwi snapshots the pasteboard and
+attempts to restore it after reading the result. Clipboard managers can record
+the temporary copy. Concurrent writes and late responses can prevent restoration
+or make the result ambiguous. Use Accessibility mode for sensitive work.
+
+Exit codes are 0 for text, 1 for an error, 2 for empty, 3 for unavailable,
+and 4 for a recognized secure field or Secure Event Input. A missing selection
+in an app without Accessibility support may appear as unavailable.
+
 ## Cursor follows focus
 
 Set `cursor_follows_focus = true` at the top level of your configuration to move the cursor into a newly focused window when it is on another display, and into the focused window after moving it to another display. It is disabled by default. Keyboard-driven app and window switches are supported; mouse activity cancels a pending move. Changes take effect on reload.
