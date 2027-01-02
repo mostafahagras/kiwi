@@ -1,4 +1,4 @@
-use super::{Capture, Method, Outcome, accessibility, ensure_front};
+use super::{Capture, Method, Outcome, Target, accessibility};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting,
@@ -32,7 +32,7 @@ fn snapshot(board: &NSPasteboard) -> Result<Items, &'static str> {
     Ok(NSArray::from_retained_slice(&items))
 }
 
-pub(super) fn copy(app: &NSRunningApplication, ax: &AXUIElement) -> Capture {
+pub(super) fn copy(app: &NSRunningApplication, ax: &AXUIElement, target: Target) -> Capture {
     // Independent CLI processes and the daemon share this advisory lock.
     let path = crate::control::default_socket_path()
         .map_err(|_| "missing home directory")?
@@ -45,8 +45,12 @@ pub(super) fn copy(app: &NSRunningApplication, ax: &AXUIElement) -> Capture {
         .map_err(|_| "cannot open selection lock")?;
     lock.try_lock()
         .map_err(|_| "another selection capture is running")?;
-    let pid = app.processIdentifier();
-    let menu = crate::menubar_items::copy_item(app);
+    // A non-activating panel receives keyboard events but does not own the menu bar.
+    let menu = if target.panel.is_some() {
+        None
+    } else {
+        crate::menubar_items::copy_item(app)
+    };
     if matches!(menu, Some((_, false))) {
         return Ok(Outcome::Empty);
     }
@@ -57,7 +61,7 @@ pub(super) fn copy(app: &NSRunningApplication, ax: &AXUIElement) -> Capture {
     if current == Outcome::Protected || (current == Outcome::Empty && !super::is_vscode(app)) {
         return Ok(current);
     }
-    ensure_front(pid)?;
+    target.check()?;
     if board.changeCount() != before {
         return Err("clipboard changed during snapshot");
     }
@@ -83,7 +87,7 @@ pub(super) fn copy(app: &NSRunningApplication, ax: &AXUIElement) -> Capture {
         std::thread::sleep(Duration::from_millis(10));
     };
     // A different app may have copied after taking focus. Never restore over it.
-    ensure_front(pid)?;
+    target.check()?;
     let whole_line = super::is_vscode(app)
         && board
             .dataForType(objc2_foundation::ns_string!("org.chromium.web-custom-data"))

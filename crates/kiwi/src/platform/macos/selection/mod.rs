@@ -1,9 +1,10 @@
 mod accessibility;
 mod clipboard;
+mod target;
 
-use objc2_app_kit::NSWorkspace;
 use objc2_application_services::AXUIElement;
 use serde::{Deserialize, Serialize};
+use target::Target;
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -30,17 +31,6 @@ pub(crate) enum Outcome {
 
 type Capture = Result<Outcome, &'static str>;
 
-fn ensure_front(pid: i32) -> Result<(), &'static str> {
-    if NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .is_some_and(|a| a.processIdentifier() == pid)
-    {
-        Ok(())
-    } else {
-        Err("frontmost application changed")
-    }
-}
-
 fn is_vscode(app: &objc2_app_kit::NSRunningApplication) -> bool {
     app.bundleIdentifier().is_some_and(|id| {
         matches!(
@@ -63,22 +53,23 @@ pub(crate) fn capture(mode: Mode) -> Capture {
         if !crate::a11y::is_process_trusted() {
             return Err("Kiwi needs Accessibility permission");
         }
-        let app = NSWorkspace::sharedWorkspace()
-            .frontmostApplication()
-            .ok_or("no frontmost app")?;
-        let pid = app.processIdentifier();
+        let target = Target::resolve()?;
+        let app = objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(
+            target.pid,
+        )
+        .ok_or("selection owner exited")?;
+        let pid = target.pid;
         let ax = unsafe { AXUIElement::new_application(pid) };
         unsafe {
             ax.set_messaging_timeout(0.25);
         }
         let mut result = accessibility::read(&ax)?;
-        ensure_front(pid)?;
         // Monaco's hidden textarea may report a collapsed range even for Select All.
         let ambiguous = result == Outcome::Empty && is_vscode(&app) && mode != Mode::Accessibility;
         if needs_copy(mode, &result) || ambiguous {
-            result = clipboard::copy(&app, &ax)?;
+            result = clipboard::copy(&app, &ax, target)?;
         }
-        ensure_front(pid)?;
+        target.check()?;
         Ok(result)
     })
 }
