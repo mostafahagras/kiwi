@@ -16,6 +16,14 @@ pub struct MultiConfigError {
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum ConfigError {
+    #[error("auto_reload must be a boolean")]
+    #[diagnostic(code(config::invalid_auto_reload))]
+    InvalidAutoReload {
+        #[source_code]
+        src: NamedSource<String>,
+        #[label("expected true or false")]
+        span: SourceSpan,
+    },
     #[error("cursor_follows_focus must be a boolean")]
     #[diagnostic(code(config::invalid_cursor_follows_focus))]
     InvalidCursorFollowsFocus {

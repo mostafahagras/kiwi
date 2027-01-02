@@ -162,6 +162,17 @@ Kiwi loads config from:
 
 If neither exists, startup fails.
 
+## Automatic reload
+
+Kiwi reloads the active config by default after 250 ms without another file change.
+If validation fails, Kiwi logs the error and keeps the last working configuration.
+Save a corrected file to try again.
+
+Set `auto_reload = false` above the first TOML section to disable watching.
+To turn it back on, remove that setting or set it to `true`, then run
+`kiwi ctl reload` once. Manual reloads and reload keybindings always work.
+Changes to `cwd`, keyboard layout, and menubar settings still require a restart.
+
 ## Config Overview
 
 Top-level sections:

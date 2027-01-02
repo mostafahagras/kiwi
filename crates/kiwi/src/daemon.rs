@@ -65,12 +65,14 @@ pub fn run_daemon(config_path_override: Option<PathBuf>, log_args: LogArgs) -> C
 
     let menubar_config = config.menubar;
     // The runtime owns compiled bindings; the parsed configuration is no longer needed.
+    let auto_reload = config.auto_reload;
     drop(config);
     let runtime = DaemonRuntime::new(ready.bindings.into_hotkey_manager(), config_path.clone());
     runtime.initialize_shell();
     runtime.start().map_err(CliError::new)?;
     crate::layer_timer::init(runtime.clone());
     menubar::init(menubar_config, runtime.clone());
+    runtime.set_auto_reload(auto_reload);
     let runtime_ref = runtime.clone();
 
     let control_state = ControlState {

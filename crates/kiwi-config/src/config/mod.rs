@@ -26,6 +26,7 @@ use utils::suggest_best_match;
 
 #[derive(Debug)]
 pub struct Config {
+    pub auto_reload: bool,
     pub cursor_follows_focus: bool,
     pub cwd: String,
     pub layout: Option<String>,
@@ -79,6 +80,18 @@ pub fn parse_config_with_layout_resolver(
         .as_table()
         .ok_or_else(|| miette::miette!("Root is not a table"))?;
     let mut errors = Vec::new();
+
+    let mut auto_reload = true;
+    if let Some(value) = root.get("auto_reload") {
+        if let Some(enabled) = value.as_bool() {
+            auto_reload = enabled;
+        } else {
+            errors.push(ConfigError::InvalidAutoReload {
+                src: src.clone(),
+                span: SourceSpan::new(value.span.start.into(), value.span.end - value.span.start),
+            });
+        }
+    }
 
     let mut cursor_follows_focus = false;
     if let Some(value) = root.get("cursor_follows_focus") {
@@ -403,6 +416,7 @@ pub fn parse_config_with_layout_resolver(
     }
 
     let config = Config {
+        auto_reload,
         cursor_follows_focus,
         apps,
         cwd,
@@ -647,6 +661,14 @@ tabs = ["Ghostty"]
             }
             _ => panic!("expected type action"),
         }
+    }
+
+    #[test]
+    fn auto_reload_config_validates() {
+        let parse = |source| super::parse_config(source, std::path::PathBuf::from("test.toml"));
+        assert!(parse("").unwrap().auto_reload);
+        assert!(!parse("auto_reload = false").unwrap().auto_reload);
+        assert!(parse("auto_reload = 'yes'").is_err());
     }
 
     #[test]

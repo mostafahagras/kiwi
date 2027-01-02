@@ -1,3 +1,4 @@
+mod watcher;
 use crate::engine_store::EngineStore;
 use crate::input::IncomingKeyEvent;
 use kiwi_core::hotkey::HotkeyManager;
@@ -68,7 +69,7 @@ pub struct InjectOutcome {
 }
 
 pub(crate) struct Reload {
-    lock: Mutex<()>,
+    watcher: Mutex<Option<notify::RecommendedWatcher>>,
     config_path: PathBuf,
     manager: Arc<EngineStore>,
     window_history: Arc<crate::actions::WindowHistory>,
@@ -76,8 +77,31 @@ pub(crate) struct Reload {
 }
 
 impl Reload {
-    pub(crate) fn run(&self) -> Result<(), String> {
-        let _guard = self.lock.lock().expect("reload lock poisoned");
+    fn configure(
+        self: &Arc<Self>,
+        watcher: &mut Option<notify::RecommendedWatcher>,
+        enabled: bool,
+    ) {
+        if !enabled {
+            *watcher = None;
+        } else if watcher.is_none() {
+            match watcher::start(&self.config_path, Arc::downgrade(self)) {
+                Ok(handle) => *watcher = Some(handle),
+                Err(error) => error!("Cannot watch {}: {error}", self.config_path.display()),
+            }
+        }
+    }
+
+    pub(crate) fn run(self: &Arc<Self>) -> Result<(), String> {
+        self.apply(false)
+    }
+
+    fn apply(self: &Arc<Self>, automatic: bool) -> Result<(), String> {
+        // Serialize manual and automatic reloads, including changes to the watcher.
+        let mut watcher = self.watcher.lock().expect("reload lock poisoned");
+        if automatic && watcher.is_none() {
+            return Ok(());
+        }
         info!("Reloading configuration...");
         let ready = crate::load_config_from_path(&self.config_path)
             .map_err(|error| format!("failed to load config: {error:?}"))?;
@@ -87,6 +111,7 @@ impl Reload {
             .with(move |engine| engine.replace_hotkeys(ready.bindings.into_hotkey_manager()));
         self.window_history.clear();
         crate::menubar::request_refresh();
+        self.configure(&mut watcher, ready.config.auto_reload);
         info!("Configuration reloaded.");
         Ok(())
     }
@@ -116,7 +141,7 @@ impl DaemonRuntime {
         let window_history = Arc::new(crate::actions::WindowHistory::default());
         let shell = Arc::new(crate::shell_runtime::Shell::new());
         let reload = Arc::new(Reload {
-            lock: Mutex::new(()),
+            watcher: Mutex::new(None),
             config_path: config_path.clone(),
             manager: manager.clone(),
             window_history: window_history.clone(),
@@ -142,6 +167,11 @@ impl DaemonRuntime {
         self.action_executor
             .set(executor)
             .map_err(|_| "action executor already started".to_string())
+    }
+
+    pub(crate) fn set_auto_reload(&self, enabled: bool) {
+        let mut watcher = self.reload.watcher.lock().expect("reload lock poisoned");
+        self.reload.configure(&mut watcher, enabled);
     }
 
     pub fn initialize_shell(&self) {

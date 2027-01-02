@@ -20,6 +20,12 @@ TOML, checks the host's keyboard layouts, and compiles bindings. A `ReadyConfig`
 contains both startup settings and compiled bindings; the input state machine
 is initialized from those bindings with no active layers or held keys.
 
+By default, the runtime watches the resolved config file’s parent directory
+using macOS FSEvents so atomic replacements are detected. A worker waits for
+250 ms of quiet on the config path before requesting a reload. Disabling
+`auto_reload` drops the watcher and closes the worker’s channel. A successful
+manual reload can enable it again.
+
 Reload requests are serialized. A candidate is loaded before replacing the
 current state, so a parse or compilation error leaves bindings unchanged. Once
 loaded, the shell PATH cache is refreshed, the input owner installs a fresh

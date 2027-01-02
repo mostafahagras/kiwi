@@ -57,7 +57,7 @@ fn parse_keybinding_inner(
     for &part in &parts {
         let raw_m = Modifiers::parse(part);
         let is_valid_mod = !raw_m.is_empty();
-        let is_valid_alias = ctx.modifier_names.contains(&part.to_string());
+        let is_valid_alias = ctx.modifier_names.iter().any(|name| name == part);
         let k = Key::parse(part);
         let is_valid_key = k.is_some();
 
